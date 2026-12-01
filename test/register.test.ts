@@ -1,0 +1,201 @@
+/**
+ * The smelter's quarter, driven through the operations.
+ *
+ * This is the first test that runs the design rather than checking a structure:
+ * material arrives, a batch loses some of it, product ships, and the period
+ * closes. The refusals are as much the subject as the writes.
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import { generateKeyPair, signerFor } from "../src/crypto.js";
+import { Register, RefusedError } from "../src/register.js";
+import { foldSum, verifySum, buildSumTree, leafDigest, leafNonce } from "../src/sumtree.js";
+import { verifyInclusion } from "../src/log.js";
+import { leafHash, fromHex, toHex } from "../src/hash.js";
+import { hashableEntry, type AttributeRule } from "../src/entry.js";
+
+const REG = "did:webvh:registry.example.th:smelter-chonburi";
+const CERT = "https://schemes.example.org/copper-mark/responsible-production";
+
+const RULES: AttributeRule[] = [{
+  attribute: CERT, kind: "mass-share", direction: "benefit",
+  custodyModel: "mass-balance", apportionment: "elective", unit: "TNE",
+}];
+
+/** Deterministic, so a failure is reproducible. */
+function makeRegister(): Register {
+  let t = 0;
+  let r = 0;
+  return new Register({
+    register: REG,
+    signer: signerFor(generateKeyPair(`${REG}#log-signing`)),
+    now: () => `2026-01-${String(++t).padStart(2, "0")}T00:00:00Z`.replace(/-(\d\d)T/, (_, d) =>
+      `-${String(Math.min(Number(d), 28)).padStart(2, "0")}T`),
+    random: (n) => { const b = new Uint8Array(n); b.fill(++r % 251); return b; },
+  });
+}
+
+function quarter(): Register {
+  const reg = makeRegister();
+  reg.openPeriod({
+    rules: RULES,
+    balancingPeriod: { from: "2026-01-01T00:00:00Z", to: "2026-03-31T23:59:59Z" },
+    witnesses: ["did:webvh:witness.example.th:aggregator"],
+    sumRootSchedule: "period-close",
+  });
+  reg.receive({ attribute: [CERT], quantity: 99, unit: "TNE", massBasis: "contained-dry",
+                derivedFrom: "did:webvh:registry.example.cl:mine-a#9" });
+  reg.receive({ attribute: [CERT], quantity: 801, unit: "TNE", massBasis: "contained-dry",
+                derivedFrom: "did:webvh:registry.example.cl:mine-b#9" });
+  reg.writeOff({ attribute: [CERT], quantity: 18, unit: "TNE", massBasis: "contained-dry",
+                 reason: "process-loss" });
+  reg.receive({ attribute: [], quantity: 450, unit: "TNE", massBasis: "contained-dry" });
+  reg.writeOff({ attribute: [], quantity: 9, unit: "TNE", massBasis: "contained-dry",
+                 reason: "process-loss" });
+  for (const q of [9, 171, 140, 100, 120, 80, 150, 100]) {
+    reg.allocate({ attribute: [CERT], quantity: q, unit: "TNE", massBasis: "contained-dry",
+                   counterparty: `did:web:buyer-${q}.example` });
+  }
+  reg.allocate({ attribute: [], quantity: 441, unit: "TNE", massBasis: "contained-dry",
+                 counterparty: "did:web:various.example" });
+  return reg;
+}
+
+test("nothing ships before there is a holding to draw it from", () => {
+  const reg = makeRegister();
+  reg.openPeriod({ rules: RULES, balancingPeriod: { from: "a", to: "b" } });
+  assert.throws(
+    () => reg.allocate({ attribute: [CERT], quantity: 9, unit: "TNE",
+                         counterparty: "did:web:buyer.example" }),
+    (e: unknown) => e instanceof RefusedError && e.invariant === "allocation-bound"
+      && /Nothing ships until there is a holding/.test(e.message),
+  );
+  reg.receive({ attribute: [CERT], quantity: 9, unit: "TNE" });
+  assert.doesNotThrow(() => reg.allocate({ attribute: [CERT], quantity: 9, unit: "TNE",
+                                           counterparty: "did:web:buyer.example" }));
+  assert.throws(() => reg.allocate({ attribute: [CERT], quantity: 0.1, unit: "TNE",
+                                     counterparty: "did:web:buyer.example" }), RefusedError,
+    "and the holding is now spent");
+});
+
+test("the quarter balances exactly as the whiteboard says", () => {
+  const reg = quarter();
+  const m = reg.material();
+  assert.equal(m.inbound, 1350);
+  assert.equal(m.lost, 27);
+  assert.equal(m.allocated, 1311);
+  assert.equal(m.closing, 12);
+
+  const c = reg.attribute(CERT);
+  assert.equal(c.inbound, 900);
+  assert.equal(c.lost, 18);
+  assert.equal(c.allocated, 870);
+  assert.equal(c.closing, 12);
+  assert.deepEqual(reg.findings(), []);
+});
+
+test("an unattributed sale eats unattributed stock first", () => {
+  const reg = quarter();
+  const uncertified = reg.entries.find((e) => e.type === "allocation" && e.attribute.length === 0)!;
+  const drawn = (uncertified.parent ?? []).map((p) => p.entry);
+  assert.deepEqual(drawn, [`${REG}#5`],
+    "441 t of plain copper comes off the plain holding, not off certified stock");
+});
+
+test("a certified sale draws proportionally across the certified holdings", () => {
+  const reg = quarter();
+  const first = reg.entries.find((e) => e.type === "allocation")!;
+  const parents = first.parent ?? [];
+  assert.equal(parents.length, 2, "two certified deliveries, so two parents");
+  assert.equal(parents.reduce((a, p) => a + p.quantity, 0), 9);
+  assert.ok(parents[1]!.quantity > parents[0]!.quantity,
+    "the larger delivery carries the larger share");
+});
+
+test("closing the period publishes one total, a mapping and a digest row", () => {
+  const reg = quarter();
+  const { sumRoots, listCommitment, close } = reg.closePeriod();
+  assert.equal(sumRoots.length, 1);
+  const sr = sumRoots[0]!.sumRoot!;
+  assert.equal(sr.total, 870);
+  assert.equal(sr.leafCount, 8);
+  assert.equal(sr.mapping.length, 8);
+  assert.equal(sr.leafDigests.length, 8);
+  assert.deepEqual(sr.mapping.map((m) => m.sequence), [7, 8, 9, 10, 11, 12, 13, 14]);
+
+  assert.equal(listCommitment.list!.leafCount, 3, "three deliveries");
+  assert.equal(listCommitment.list!.evidenceProfile.committedDocument, 2);
+  assert.equal(listCommitment.list!.evidenceProfile.typedIn, 1,
+    "the delivery that arrived with no receipt shows as typed in");
+
+  assert.equal(close.closing!.find((c) => c.attribute === CERT)!.quantity, 12);
+  assert.throws(() => reg.closePeriod(), RefusedError);
+});
+
+test("a buyer verifies its own entry and reads the total, from what it was handed", () => {
+  const reg = quarter();
+  reg.closePeriod();
+  const mine = reg.entries.find((e) => e.type === "allocation" && e.quantity === 9)!;
+
+  // the log side: its own entry is in the book
+  const leaf = leafHash(reg.nonceOf(mine.sequence)!, hashableEntry(mine));
+  const proof = reg.proofFor(mine.sequence);
+  assert.ok(verifyInclusion(leaf, mine.sequence - 1, reg.entries.length, proof, reg.root()));
+
+  // the sum side: its own leaf folds to the published total
+  const sp = reg.sumProofFor(CERT, mine.sequence)!;
+  assert.equal(sp.index, 0);
+  assert.deepEqual(sp.proof.map((p) => p.quantity), [171, 240, 450]);
+  const folded = foldSum(sp.leaf, sp.index, 8, sp.proof);
+  assert.equal(folded.quantity, 870);
+  assert.ok(verifySum(sp.leaf, sp.index, 8, sp.proof, buildSumTree(reg.sumTree(CERT)!.leaves)));
+
+  // and the public digest row confirms the tree committed nine tonnes, not zero
+  const sr = reg.entries.find((e) => e.type === "sum-root")!.sumRoot!;
+  const mineDigest = leafDigest(leafNonce(reg.secretOf(mine.sequence)!, sr.version),
+                                { sequence: mine.sequence, quantity: 9 }, `${CERT}/${sr.version}`);
+  assert.equal(sr.leafDigests[0], toHex(mineDigest));
+});
+
+test("the digest row does not open for a quantity the tree did not commit", () => {
+  const reg = quarter();
+  reg.closePeriod();
+  const mine = reg.entries.find((e) => e.type === "allocation" && e.quantity === 9)!;
+  const sr = reg.entries.find((e) => e.type === "sum-root")!.sumRoot!;
+  const asZero = leafDigest(leafNonce(reg.secretOf(mine.sequence)!, sr.version),
+                            { sequence: mine.sequence, quantity: 0 }, `${CERT}/${sr.version}`);
+  assert.notEqual(sr.leafDigests[0], toHex(asZero),
+    "a tree that committed zero for this holder would be caught here");
+});
+
+test("a terminal entry cannot be drawn on, and a period opens once", () => {
+  const reg = quarter();
+  const loss = reg.entries.find((e) => e.type === "loss")!;
+  assert.throws(() => reg.allocate({
+    attribute: [CERT], quantity: 1, unit: "TNE", counterparty: "did:web:x.example",
+    from: [{ entry: `${REG}#${loss.sequence}`, quantity: 1 }],
+  }), (e: unknown) => e instanceof RefusedError && e.invariant === "terminal-acquittal");
+  assert.throws(() => reg.openPeriod({ rules: RULES, balancingPeriod: { from: "a", to: "b" } }),
+    RefusedError);
+});
+
+test("customer X's 180 tonnes is refused, not recorded and caught later", () => {
+  const reg = quarter();
+  assert.throws(() => reg.allocate({
+    attribute: [CERT], quantity: 180, unit: "TNE", massBasis: "contained-dry",
+    counterparty: "did:web:customer-x.example",
+  }), (e: unknown) => e instanceof RefusedError && /12 available/.test(e.message));
+  assert.deepEqual(reg.findings(), [], "and the book is still clean");
+});
+
+test("the head moves with every entry and the root changes with it", () => {
+  const reg = makeRegister();
+  reg.openPeriod({ rules: RULES, balancingPeriod: { from: "a", to: "b" } });
+  const first = reg.head();
+  reg.receive({ attribute: [CERT], quantity: 1, unit: "TNE" });
+  const second = reg.head();
+  assert.equal(first.treeSize, 1);
+  assert.equal(second.treeSize, 2);
+  assert.notEqual(first.root, second.root);
+  assert.ok(fromHex(second.root).length === 32);
+});

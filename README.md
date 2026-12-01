@@ -27,9 +27,27 @@ pnpm build
 | `crypto` | A signer and verifier interface, with Ed25519 over node's own crypto for tests and the sandbox |
 | `head` | The signed head, countersignatures, and verification that reports forged proofs rather than ignoring them |
 | `witness` | The one rule that makes witnessing worth anything, and a lazy witness to show what its absence costs |
+| `register` | One facility's book and the ten operations that write to it, including period close |
 
-Still to come, in the order the design sets out: the ten operations, period open and close, and the
-audit pass.
+Still to come: receipts and the period bundle, then the audit pass.
+
+## The operations
+
+Open a period, issue, receive, allocate, divide, acquit, write off, expire, correct, close a period.
+Each appends exactly one entry and refuses what one book can refuse on its own.
+
+The refusals are the interesting part. `allocate` draws against holdings and refuses when there are
+none, which is the allocation bound rather than a rule this library invents: nothing ships until
+there is a holding to draw it from. Drawing follows two rules in order. Least-attributed tier first,
+so a sale carrying no claim consumes plain stock before it eats certified holdings, because drawing
+certified material out under no attribute would destroy the certification for nothing. Then
+proportionally within a tier, so holdings stay a set and no fusion is the easy path.
+
+`closePeriod` publishes once: a sum root per attribute carrying its total, leaf count, the mapping
+from each leaf to the log entry behind it and a salted digest per leaf; a list commitment carrying
+counts and an evidence profile and naming no supplier; and a close entry stating what is held. Once,
+because a total republished after every allocation could be differenced against the one before it,
+which hands an observer the sales book one sale at a time.
 
 ## Witnessing
 

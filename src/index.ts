@@ -7,3 +7,4 @@ export * from "./balance.js";
 export * from "./crypto.js";
 export * from "./head.js";
 export * from "./witness.js";
+export * from "./register.js";

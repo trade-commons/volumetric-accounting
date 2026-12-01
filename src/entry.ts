@@ -17,6 +17,7 @@ export type EntryType =
   | "loss"         // terminal, never allocatable
   | "expiry"
   | "correction"
+  | "period-close"
   | "sum-root"         // public by rule
   | "list-commitment"; // public by rule
 
@@ -55,6 +56,31 @@ export interface ParentRef {
   readonly quantity: number;
 }
 
+/** The public content of a sum-root entry. Published once per balancing period. */
+export interface SumRootContent {
+  readonly version: number;
+  readonly root: string;
+  readonly total: number;
+  readonly leafCount: number;
+  /** Which log entry each leaf stands for: what makes an omission provable. */
+  readonly mapping: readonly { readonly leaf: number; readonly sequence: number }[];
+  /** One salted digest per leaf, so a holder can confirm its own committed quantity. */
+  readonly leafDigests: readonly string[];
+}
+
+/** The public content of a list-commitment entry: counts, never identities. */
+export interface ListContent {
+  readonly leafCount: number;
+  readonly sourceCount: number;
+  readonly evidenceProfile: {
+    readonly signedEvent: number;
+    readonly committedDocument: number;
+    readonly uncommittedDocument: number;
+    readonly typedIn: number;
+  };
+  readonly mapping: readonly { readonly leaf: number; readonly sequence: number }[];
+}
+
 export interface Entry {
   readonly type: EntryType;
   readonly register: string;
@@ -79,10 +105,21 @@ export interface Entry {
   readonly witnesses?: readonly string[];
   readonly sumRootSchedule?: "period-close" | "fixed-interval";
   readonly emissionsMethod?: "location-based" | "market-based";
+  /** On `sum-root` only, and public by rule. */
+  readonly sumRoot?: SumRootContent;
+  /** On `list-commitment` only, and public by rule. */
+  readonly list?: ListContent;
+  /** On `period-close` only. */
+  readonly closing?: readonly { readonly attribute: string; readonly quantity: number }[];
 }
 
 /** Entry types that reduce a holding without transferring it to a counterparty. */
 export const TERMINAL: ReadonlySet<EntryType> = new Set(["acquittal", "loss", "expiry"]);
+
+/** Entry types that declare rather than move a quantity. */
+export const DECLARATIVE: ReadonlySet<EntryType> = new Set([
+  "period-open", "period-close", "capacity", "sum-root", "list-commitment",
+]);
 
 /** Entry types whose content is public by rule. */
 export const PUBLIC: ReadonlySet<EntryType> = new Set(["sum-root", "list-commitment"]);
@@ -117,6 +154,12 @@ export function validateEntry(e: Entry): void {
   }
   if (e.type === "loss" && !e.reason) {
     throw new EntryError(`${where}: a loss states why, or a recovery rate cannot be read from the book`);
+  }
+  if (e.type === "sum-root" && !e.sumRoot) {
+    throw new EntryError(`${where}: a sum root publishes a root, a total, a mapping and a digest row`);
+  }
+  if (e.type === "list-commitment" && !e.list) {
+    throw new EntryError(`${where}: a list commitment publishes counts and an evidence profile`);
   }
   if (e.type === "period-open" && !e.rules?.length) {
     throw new EntryError(`${where}: a period declares its rules, none of which can be inferred later`);

@@ -1,0 +1,444 @@
+/**
+ * A register: one facility's book, and the ten operations that write to it.
+ *
+ * Every operation appends exactly one entry and enforces what one book can
+ * enforce on its own. The refusals matter as much as the writes: nothing ships
+ * until there is a holding to draw it from, which is the allocation bound and
+ * not a policy this class invents.
+ */
+import { randomBytes } from "node:crypto";
+import { canonicalise } from "./canonical.js";
+import { leafHash, toHex, type Digest } from "./hash.js";
+import { inclusionProof, treeHash } from "./log.js";
+import { statement, type HeadStatement } from "./head.js";
+import { buildSumTree, leafDigest, leafNonce, sumInclusionProof,
+         type SumNode } from "./sumtree.js";
+import { check, materialBalance, attributeBalance, type Finding } from "./balance.js";
+import { hashableEntry, validateEntry, TERMINAL,
+         type AttributeRule, type Entry, type EntryType, type EvidenceRef,
+         type ListContent, type LossReason, type ParentRef } from "./entry.js";
+import type { Signer } from "./crypto.js";
+
+export class RefusedError extends Error {
+  constructor(readonly invariant: string, message: string) {
+    super(message);
+    this.name = "RefusedError";
+  }
+}
+
+export interface RegisterOptions {
+  readonly register: string;
+  readonly signer: Signer;
+  /** Injected so a simulator can run a clock and a seed rather than wall time. */
+  readonly now?: () => string;
+  readonly random?: (bytes: number) => Uint8Array;
+}
+
+/** What a holding has left after everything drawn against it. */
+export interface Holding {
+  readonly entry: Entry;
+  readonly id: string;
+  readonly available: number;
+}
+
+export interface Declaration {
+  readonly rules: readonly AttributeRule[];
+  readonly balancingPeriod: { readonly from: string; readonly to: string };
+  readonly witnesses?: readonly string[];
+  readonly sumRootSchedule?: "period-close" | "fixed-interval";
+  readonly emissionsMethod?: "location-based" | "market-based";
+}
+
+interface Common {
+  readonly attribute?: readonly string[];
+  readonly quantity: number;
+  readonly unit?: string;
+  readonly massBasis?: string;
+  readonly evidence?: readonly EvidenceRef[];
+}
+
+export class Register {
+  readonly id: string;
+  #entries: Entry[] = [];
+  #nonces = new Map<number, Uint8Array>();
+  #secrets = new Map<number, Uint8Array>();
+  #drawn = new Map<string, number>();
+  #now: () => string;
+  #random: (n: number) => Uint8Array;
+  #signer: Signer;
+  #sumRootVersion = 0;
+
+  constructor(opts: RegisterOptions) {
+    this.id = opts.register;
+    this.#signer = opts.signer;
+    this.#now = opts.now ?? (() => new Date().toISOString());
+    this.#random = opts.random ?? ((n) => new Uint8Array(randomBytes(n)));
+  }
+
+  get entries(): readonly Entry[] { return this.#entries; }
+  get signer(): Signer { return this.#signer; }
+  idOf(sequence: number): string { return `${this.id}#${sequence}`; }
+  nonceOf(sequence: number): Uint8Array | undefined { return this.#nonces.get(sequence); }
+  secretOf(sequence: number): Uint8Array | undefined { return this.#secrets.get(sequence); }
+
+  get rules(): Map<string, AttributeRule> {
+    const open = this.#entries.find((e) => e.type === "period-open");
+    return new Map((open?.rules ?? []).map((r) => [r.attribute, r]));
+  }
+
+  // ---------------------------------------------------------------- the tree
+  leaves(): Digest[] {
+    return this.#entries.map((e) => {
+      const n = this.#nonces.get(e.sequence);
+      if (!n) throw new Error(`entry ${e.sequence} has no nonce`);
+      return leafHash(n, hashableEntry(e));
+    });
+  }
+
+  root(): Digest { return treeHash(this.leaves()); }
+
+  head(): HeadStatement {
+    return statement(this.id, this.root(), this.#entries.length, this.#now());
+  }
+
+  /** The siblings a holder needs for its own entry. */
+  proofFor(sequence: number): Digest[] {
+    return inclusionProof(this.leaves(), sequence - 1);
+  }
+
+  // ------------------------------------------------------------- the holdings
+  /**
+   * What can still be drawn on for a given scope.
+   *
+   * Least-attributed first, so an unattributed sale consumes unattributed stock
+   * before it starts eating certified holdings. Drawing proportionally across
+   * what is left is the default, which is what keeps holdings a set rather than
+   * a merged balance.
+   */
+  holdings(attribute: readonly string[] = []): Holding[] {
+    const want = new Set(attribute);
+    return this.#entries
+      .filter((e) => (e.type === "inbound" || e.type === "genesis")
+                     && [...want].every((a) => e.attribute.includes(a)))
+      .map((e) => ({ entry: e, id: this.idOf(e.sequence),
+                     available: (e.quantity ?? 0) - (this.#drawn.get(this.idOf(e.sequence)) ?? 0) }))
+      .filter((h) => h.available > 1e-9)
+      .sort((a, b) => a.entry.attribute.length - b.entry.attribute.length
+                      || a.entry.sequence - b.entry.sequence);
+  }
+
+  available(attribute: readonly string[] = []): number {
+    return this.holdings(attribute).reduce((a, h) => a + h.available, 0);
+  }
+
+  /**
+   * Draw against holdings, or refuse.
+   *
+   * Two rules, and the order matters. Least-attributed tier first, so a sale
+   * carrying no claim consumes plain stock before it starts eating certified
+   * holdings: drawing certified material out under no attribute would destroy
+   * the certification for nothing. Then proportionally within a tier, which is
+   * what keeps holdings a set rather than a merged balance, so that no fusion
+   * is the easy path and merging is what takes extra work.
+   */
+  #draw(attribute: readonly string[], quantity: number, what: string): ParentRef[] {
+    const hs = this.holdings(attribute);
+    const total = hs.reduce((a, h) => a + h.available, 0);
+    if (total + 1e-9 < quantity) {
+      throw new RefusedError("allocation-bound",
+        `${what}: ${quantity} requested against ${round(total)} available` +
+        (attribute.length ? ` for ${attribute.join(", ")}` : "") +
+        ". Nothing ships until there is a holding to draw it from.");
+    }
+
+    const tiers = new Map<string, Holding[]>();
+    for (const h of hs) {
+      const key = `${h.entry.attribute.length}:${[...h.entry.attribute].sort().join(",")}`;
+      (tiers.get(key) ?? tiers.set(key, []).get(key)!).push(h);
+    }
+    const order = [...tiers.entries()].sort(
+      (a, b) => Number(a[0].split(":")[0]) - Number(b[0].split(":")[0]) || a[0].localeCompare(b[0]));
+
+    const parents: ParentRef[] = [];
+    let left = quantity;
+    for (const [, group] of order) {
+      if (left <= 1e-9) break;
+      const pool = group.reduce((a, h) => a + h.available, 0);
+      const take = Math.min(left, pool);
+      let placed = 0;
+      group.forEach((h, i) => {
+        const last = i === group.length - 1;
+        const q = last ? round(take - placed) : round(take * h.available / pool);
+        if (q > 1e-9) {
+          parents.push({ entry: h.id, quantity: Math.min(q, round(h.available)) });
+          placed = round(placed + q);
+        }
+      });
+      left = round(left - take);
+    }
+    if (left > 1e-9) {
+      throw new RefusedError("allocation-bound", `${what}: ${round(left)} could not be drawn`);
+    }
+    return parents;
+  }
+
+  // ------------------------------------------------------------- the appending
+  #append(partial: Omit<Entry, "register" | "sequence" | "recordedAt">): Entry {
+    const entry: Entry = {
+      register: this.id,
+      sequence: this.#entries.length + 1,
+      recordedAt: this.#now(),
+      ...partial,
+    };
+    validateEntry(entry);
+    for (const p of entry.parent ?? []) {
+      const parent = this.#entries[Number(p.entry.split("#")[1]) - 1];
+      if (!parent) throw new RefusedError("allocation-bound", `${p.entry} is not in this register`);
+      if (TERMINAL.has(parent.type)) {
+        throw new RefusedError("terminal-acquittal", `${p.entry} is terminal and cannot be drawn on`);
+      }
+      const drawn = (this.#drawn.get(p.entry) ?? 0) + p.quantity;
+      if (drawn > (parent.quantity ?? 0) + 1e-9) {
+        throw new RefusedError("allocation-bound",
+          `${p.entry}: ${round(drawn)} drawn against a holding of ${parent.quantity}`);
+      }
+    }
+    for (const p of entry.parent ?? []) {
+      this.#drawn.set(p.entry, round((this.#drawn.get(p.entry) ?? 0) + p.quantity));
+    }
+    this.#entries.push(entry);
+    this.#nonces.set(entry.sequence, this.#random(32));
+    return entry;
+  }
+
+  // ------------------------------------------------------------ the operations
+  /** 1. Open a period, declaring the rules nothing else can infer. */
+  openPeriod(d: Declaration): Entry {
+    if (this.#entries.some((e) => e.type === "period-open")) {
+      throw new RefusedError("append-only", "this register already has an open period");
+    }
+    return this.#append({
+      type: "period-open", attribute: [], rules: d.rules,
+      balancingPeriod: d.balancingPeriod,
+      ...(d.witnesses ? { witnesses: d.witnesses } : {}),
+      sumRootSchedule: d.sumRootSchedule ?? "period-close",
+      ...(d.emissionsMethod ? { emissionsMethod: d.emissionsMethod } : {}),
+    });
+  }
+
+  /** 2. Issue: origination, where the attribute is created here. */
+  issue(a: Common & { readonly sourceAssessment?: string }): Entry {
+    return this.#append({
+      type: "genesis", attribute: a.attribute ?? [], quantity: a.quantity,
+      ...rest(a), ...(a.sourceAssessment ? { sourceAssessment: a.sourceAssessment } : {}),
+    });
+  }
+
+  /** 3. Receive: an inbound holding, which draws down nothing. */
+  receive(a: Common & { readonly derivedFrom?: string; readonly shipmentId?: string }): Entry {
+    return this.#append({
+      type: "inbound", attribute: a.attribute ?? [], quantity: a.quantity, ...rest(a),
+      ...(a.derivedFrom ? { derivedFrom: a.derivedFrom } : {}),
+      ...(a.shipmentId ? { shipmentId: a.shipmentId } : {}),
+    });
+  }
+
+  /** 4. Allocate: assign entitlement to a counterparty. */
+  allocate(a: Common & {
+    readonly counterparty: string;
+    readonly shipmentId?: string;
+    readonly from?: readonly ParentRef[];
+  }): Entry {
+    const attribute = a.attribute ?? [];
+    const parent = a.from ?? this.#draw(attribute, a.quantity, "allocate");
+    const e = this.#append({
+      type: "allocation", attribute, quantity: a.quantity, parent,
+      counterparty: a.counterparty, ...rest(a),
+      ...(a.shipmentId ? { shipmentId: a.shipmentId } : {}),
+    });
+    this.#secrets.set(e.sequence, this.#random(32));
+    return e;
+  }
+
+  /** 5. Divide: split one holding into two, which keeps holdings a set. */
+  divide(holding: string, quantity: number): Entry {
+    const parent = this.#entries[Number(holding.split("#")[1]) - 1];
+    if (!parent) throw new RefusedError("allocation-bound", `${holding} is not in this register`);
+    return this.#append({
+      type: "inbound", attribute: parent.attribute, quantity,
+      ...(parent.unit ? { unit: parent.unit } : {}),
+      ...(parent.massBasis ? { massBasis: parent.massBasis } : {}),
+      parent: [{ entry: holding, quantity }],
+    });
+  }
+
+  /** 6. Acquit: quantification stops here and the chain ends. */
+  acquit(a: Common & { readonly counterparty?: string }): Entry {
+    const attribute = a.attribute ?? [];
+    return this.#append({
+      type: "acquittal", attribute, quantity: a.quantity,
+      parent: this.#draw(attribute, a.quantity, "acquit"),
+      ...(a.counterparty ? { counterparty: a.counterparty } : {}), ...rest(a),
+    });
+  }
+
+  /** 7. Write off: material lost, terminal and never allocatable. */
+  writeOff(a: Common & { readonly reason: LossReason }): Entry {
+    const attribute = a.attribute ?? [];
+    return this.#append({
+      type: "loss", attribute, quantity: a.quantity, reason: a.reason,
+      parent: this.#draw(attribute, a.quantity, "write off"), ...rest(a),
+    });
+  }
+
+  /** 8. Expire: unallocated balance at period close. */
+  expire(a: Common): Entry {
+    const attribute = a.attribute ?? [];
+    return this.#append({
+      type: "expiry", attribute, quantity: a.quantity,
+      parent: this.#draw(attribute, a.quantity, "expire"), ...rest(a),
+    });
+  }
+
+  /** 9. Correct: a superseding assessment, since a written entry is never rewritten. */
+  correct(a: Common & { readonly sourceAssessment: string }): Entry {
+    return this.#append({
+      type: "correction", attribute: a.attribute ?? [], quantity: a.quantity,
+      sourceAssessment: a.sourceAssessment, ...rest(a),
+    });
+  }
+
+  /**
+   * 10. Close the period.
+   *
+   * Publishing the totals is the one moment anything about quantities becomes
+   * public, and it happens once. A total republished after every allocation
+   * could be differenced against the one before it, which hands an observer the
+   * sales book one sale at a time.
+   */
+  closePeriod(): {
+    readonly sumRoots: Entry[];
+    readonly listCommitment: Entry;
+    readonly close: Entry;
+  } {
+    if (this.#entries.some((e) => e.type === "period-close")) {
+      throw new RefusedError("append-only", "this period is already closed");
+    }
+    this.#sumRootVersion += 1;
+
+    const sumRoots: Entry[] = [];
+    for (const [attribute, rule] of this.rules) {
+      const built = this.sumTree(attribute);
+      if (!built) continue;
+      sumRoots.push(this.#append({
+        type: "sum-root",
+        attribute: [attribute],
+        quantity: built.root.quantity,
+        unit: rule.unit,
+        sumRoot: {
+          version: this.#sumRootVersion,
+          root: toHex(built.root.hash),
+          total: built.root.quantity,
+          leafCount: built.leaves.length,
+          mapping: built.mapping,
+          leafDigests: built.digests.map(toHex),
+        },
+      }));
+    }
+
+    const listCommitment = this.#append({
+      type: "list-commitment",
+      attribute: [],
+      list: this.#inboundCommitment(),
+    });
+
+    const close = this.#append({
+      type: "period-close",
+      attribute: [],
+      closing: [...this.rules.keys()].map((attribute) => ({
+        attribute,
+        quantity: round(this.available([attribute])),
+      })),
+    });
+    return { sumRoots, listCommitment, close };
+  }
+
+  /**
+   * What the inbound side commits to: counts and an evidence profile, never a
+   * supplier. A facility that admits three typed-in deliveries is making a
+   * weaker claim than one that does not, and the weaker claim is the credible
+   * one.
+   */
+  #inboundCommitment(): ListContent {
+    const inbound = this.#entries.filter((e) => e.type === "inbound");
+    const profile = { signedEvent: 0, committedDocument: 0, uncommittedDocument: 0, typedIn: 0 };
+    for (const e of inbound) {
+      if (e.evidence?.some((v) => v.role === "event" && v.issuer)) profile.signedEvent += 1;
+      else if (e.derivedFrom) profile.committedDocument += 1;
+      else if (e.evidence?.length) profile.uncommittedDocument += 1;
+      else profile.typedIn += 1;
+    }
+    return {
+      leafCount: inbound.length,
+      sourceCount: new Set(inbound.map((e) => e.derivedFrom ?? `unevidenced:${e.sequence}`)).size,
+      evidenceProfile: profile,
+      mapping: inbound.map((e, i) => ({ leaf: i + 1, sequence: e.sequence })),
+    };
+  }
+
+  // -------------------------------------------------------------- the sum tree
+  /** The sum tree for one attribute, over its allocations in log order. */
+  sumTree(attribute: string): {
+    readonly leaves: SumNode[];
+    readonly root: SumNode;
+    readonly mapping: { leaf: number; sequence: number }[];
+    readonly digests: Digest[];
+    readonly scope: string;
+  } | undefined {
+    const rule = this.rules.get(attribute);
+    if (!rule) return undefined;
+    const allocations = this.#entries.filter(
+      (e) => e.type === "allocation" && e.attribute.includes(attribute));
+    if (allocations.length === 0) return undefined;
+    const scope = `${attribute}/${this.#sumRootVersion}`;
+    const digests = allocations.map((e) => {
+      const secret = this.#secrets.get(e.sequence) ?? new Uint8Array(32);
+      return leafDigest(leafNonce(secret, this.#sumRootVersion),
+                        { sequence: e.sequence, quantity: e.quantity ?? 0 }, scope);
+    });
+    const leaves: SumNode[] = allocations.map((e, i) => ({
+      quantity: e.quantity ?? 0, hash: digests[i]!,
+    }));
+    return {
+      leaves, root: buildSumTree(leaves), digests, scope,
+      mapping: allocations.map((e, i) => ({ leaf: i + 1, sequence: e.sequence })),
+    };
+  }
+
+  sumProofFor(attribute: string, sequence: number): { leaf: SumNode; index: number; proof: SumNode[] } | undefined {
+    const built = this.sumTree(attribute);
+    if (!built) return undefined;
+    const index = built.mapping.findIndex((m) => m.sequence === sequence);
+    if (index < 0) return undefined;
+    return { leaf: built.leaves[index]!, index, proof: sumInclusionProof(built.leaves, index) };
+  }
+
+  // ------------------------------------------------------------------ checking
+  findings(): Finding[] { return check(this.#entries); }
+  material() { return materialBalance(this.#entries); }
+  attribute(a: string) { return attributeBalance(this.#entries, a); }
+
+  toJSON(): string { return canonicalise(JSON.parse(JSON.stringify(this.#entries))); }
+}
+
+function rest(a: Common) {
+  return {
+    ...(a.unit ? { unit: a.unit } : {}),
+    ...(a.massBasis ? { massBasis: a.massBasis } : {}),
+    ...(a.evidence ? { evidence: a.evidence } : {}),
+  };
+}
+
+function round(n: number): number {
+  return Math.round(n * 1e6) / 1e6;
+}
