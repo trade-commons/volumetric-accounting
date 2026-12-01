@@ -70,7 +70,15 @@ const unwire = (n: WireSumNode): SumNode => ({ quantity: n.quantity, hash: fromH
  * A node issues this immediately after the allocation it describes, so the head
  * it carries is the head that covers it.
  */
-export function issueReceipt(reg: Register, sequence: number, head: Head): Receipt {
+export type ProofScope =
+  /** What exists when the goods move: enough to prove the entry is in the book. */
+  | "movement"
+  /** Everything, including what only exists once the balance is struck. */
+  | "bundle";
+
+export function issueReceipt(
+  reg: Register, sequence: number, head: Head, scope: ProofScope = "bundle",
+): Receipt {
   const entry = reg.entries[sequence - 1];
   if (!entry) throw new RangeError(`${reg.id}#${sequence} is not in this register`);
   const nonce = reg.nonceOf(sequence);
@@ -78,7 +86,7 @@ export function issueReceipt(reg: Register, sequence: number, head: Head): Recei
   const secret = reg.secretOf(sequence);
 
   const sumPaths: SumPath[] = [];
-  for (const attribute of entry.attribute) {
+  for (const attribute of scope === "bundle" ? entry.attribute : []) {
     const sr = [...reg.entries].reverse().find(
       (e) => e.type === "sum-root" && e.attribute.includes(attribute));
     const built = reg.sumTree(attribute);
@@ -102,7 +110,9 @@ export function issueReceipt(reg: Register, sequence: number, head: Head): Recei
     register: reg.id,
     entry,
     entryNonce: toHex(nonce),
-    ...(secret ? { leafSecret: toHex(secret) } : {}),
+    // The secret opens every future digest row, so it travels with the bundle
+    // and not with an event that gets forwarded to brokers and customs.
+    ...(secret && scope === "bundle" ? { leafSecret: toHex(secret) } : {}),
     leafIndex: sequence - 1,
     inclusionProof: reg.proofFor(sequence, head.treeSize).map(toHex),
     head,
