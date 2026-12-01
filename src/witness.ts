@@ -35,6 +35,14 @@ export class EquivocationError extends Error {
 
 export class ExtensionError extends Error {}
 
+/**
+ * Either the proof itself, or a way to ask for the one that is needed.
+ *
+ * The second is what a deployment looks like: only the witness knows which
+ * size it last signed.
+ */
+export type ConsistencyProof = readonly string[] | ((fromSize: number) => readonly string[]);
+
 /** What a witness remembers, which is one line per register. */
 export interface WitnessStore {
   get(register: string): WitnessState | undefined;
@@ -61,7 +69,7 @@ export class Witness {
    * The consistency proof is how the witness checks the head extends what it
    * last signed, over the only thing it is allowed to know: roots and sizes.
    */
-  countersign(head: HeadStatement, consistency: readonly string[] = []): Proof {
+  countersign(head: HeadStatement, consistency: ConsistencyProof = []): Proof {
     const last = this.store.get(head.register);
     if (last) {
       if (head.treeSize === last.treeSize) {
@@ -72,9 +80,16 @@ export class Witness {
           `${head.register}: size ${head.treeSize} is behind the ${last.treeSize} already signed`,
         );
       } else {
+        // The witness knows what it last signed, so it asks for exactly the
+        // proof it needs rather than making the caller guess. A provider is
+        // what a deployment looks like: the register serves the proof on
+        // request, over sizes and roots and nothing else.
+        const supplied = typeof consistency === "function"
+          ? consistency(last.treeSize)
+          : consistency;
         const ok = verifyConsistency(
           last.treeSize, fromHex(last.root), head.treeSize, fromHex(head.root),
-          consistency.map(fromHex),
+          supplied.map(fromHex),
         );
         if (!ok) {
           throw new ExtensionError(

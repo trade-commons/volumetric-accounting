@@ -222,6 +222,34 @@ export class Register {
     return entry;
   }
 
+  /**
+   * Replay one persisted entry.
+   *
+   * Deliberately a replay rather than a restore. The entry goes back through
+   * the same validation and the same drawdown checks it faced when it was
+   * written, so a file edited by hand fails to load instead of loading as a
+   * valid register. Its nonce comes with it, because a leaf cannot be rebuilt
+   * without the nonce it was salted with.
+   */
+  restore(entry: Entry, nonce?: Uint8Array, secret?: Uint8Array): Entry {
+    if (entry.register !== this.id) {
+      throw new RefusedError("append-only",
+        `${entry.register}#${entry.sequence} does not belong to ${this.id}`);
+    }
+    if (entry.sequence !== this.#entries.length + 1) {
+      throw new RefusedError("sequence-gapless",
+        `expected sequence ${this.#entries.length + 1}, found ${entry.sequence}`);
+    }
+    const { register: _r, sequence: _s, recordedAt, ...rest } = entry;
+    const appended = this.#append({ ...rest } as Omit<Entry, "register" | "sequence" | "recordedAt">);
+    // #append stamps its own time; keep the one the entry was written with, or
+    // the leaf will not rebuild.
+    this.#entries[this.#entries.length - 1] = { ...appended, recordedAt };
+    if (nonce) this.#nonces.set(entry.sequence, nonce);
+    if (secret) this.#secrets.set(entry.sequence, secret);
+    return this.#entries[this.#entries.length - 1]!;
+  }
+
   // ------------------------------------------------------------ the operations
   /** 1. Open a period, declaring the rules nothing else can infer. */
   openPeriod(d: Declaration): Entry {
