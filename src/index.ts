@@ -4,3 +4,6 @@ export * from "./log.js";
 export * from "./sumtree.js";
 export * from "./entry.js";
 export * from "./balance.js";
+export * from "./crypto.js";
+export * from "./head.js";
+export * from "./witness.js";

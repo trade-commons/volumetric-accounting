@@ -24,9 +24,28 @@ pnpm build
 | `sumtree` | The quantity-carrying tree: leaf digests, derived per-rewrite nonces, and the fold that yields a total |
 | `entry` | The entry model, the eleven types, and the structural checks that run before anything is hashed |
 | `balance` | Material and per-attribute balances, and the invariants one book can be checked against alone |
+| `crypto` | A signer and verifier interface, with Ed25519 over node's own crypto for tests and the sandbox |
+| `head` | The signed head, countersignatures, and verification that reports forged proofs rather than ignoring them |
+| `witness` | The one rule that makes witnessing worth anything, and a lazy witness to show what its absence costs |
 
-Still to come, in the order the design sets out: the ten operations, the head and its witness
-co-signatures, period open and close, and the audit pass.
+Still to come, in the order the design sets out: the ten operations, period open and close, and the
+audit pass.
+
+## Witnessing
+
+A witness signs at most one head per tree size, and only where that head provably extends the last
+one it signed. Keeping that state is the entire service. `Witness` refuses equivocation with the two
+conflicting statements attached, refuses a head that goes backwards, and refuses one that arrives
+without a consistency proof.
+
+`LazyWitness` is in the library deliberately. It signs whatever it is handed, which provides a
+timestamp and no guarantee at all, and the test that puts the two side by side is the clearest
+statement of what the rule buys: an honest witness signs one of two conflicting heads and refuses the
+other, while a lazy one signs both and has guaranteed nothing.
+
+Signing sits behind an interface because the toolkit signs through `vckit` in production and should
+not reimplement primitives. Ed25519 over node's own crypto is included so the library can be tested
+and the sandbox can run.
 
 ## What a single book can and cannot prove
 
@@ -57,6 +76,11 @@ does not pretend otherwise.
 certified sales folding to 870 against 882 that survived the furnace, a material balance of 1,350 in
 against 1,311 allocated, 27 lost and 12 held, and a carbon pool of 4,270 over 1,323 tonnes giving an
 intensity of 3.23. If the explanation and the code ever disagree, these fail.
+
+One documented figure did not survive being measured. The notes said a witness receives "about a
+hundred bytes"; the signed head statement is 184, most of it the register identifier and the hex
+root. The test pins the number, and the documents were corrected to match rather than the other way
+round.
 
 `test/trees.test.ts` does what a worked example cannot, and walks every leaf of every tree size. That
 exists because the first version of the fold consumed a bottom-up proof while descending from the
