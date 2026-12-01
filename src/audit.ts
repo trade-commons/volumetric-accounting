@@ -55,7 +55,7 @@ const CHECKS = [
   "leaf-recompute", "canonicalisation-stable", "head-folds", "head-chain",
   "no-equivocation", "witness-signatures", "sequence-gapless", "invariants",
   "sum-root-total", "leaf-digests", "list-commitment-total", "duplicate-upstream",
-  "duplicate-shipment", "unresolved-holdings", "running-total",
+  "duplicate-shipment", "unresolved-holdings", "running-total", "claim-provenance",
 ] as const;
 
 export function audit(input: AuditInput, resolve: ResolveKey): AuditReport {
@@ -174,6 +174,24 @@ export function audit(input: AuditInput, resolve: ResolveKey): AuditReport {
     const inbound = entries.filter((x) => x.type === "inbound" && x.sequence < e.sequence);
     if (e.list.leafCount !== inbound.length) {
       f.push({ invariant: "list-commitment-total", entry: id(e), detail: `publishes ${e.list.leafCount} deliveries against ${inbound.length}` });
+    }
+  }
+
+  // --- the documents a claim rests on ------------------------------------
+  // A claim without a bound passport is a quality this register asserted about
+  // itself, and a reference without a digest is one that can be swapped later.
+  for (const e of entries) {
+    if (e.type !== "allocation" || e.attribute.length === 0) continue;
+    if (!e.passport) {
+      f.push({ invariant: "claim-provenance", entry: id(e),
+               detail: "allocates a claim without naming the passport it comes from" });
+    } else if (!e.passport.digestMultibase) {
+      f.push({ invariant: "claim-provenance", entry: id(e),
+               detail: "names a passport without binding it, so it can be substituted" });
+    }
+    if (e.event && !e.event.digestMultibase) {
+      f.push({ invariant: "claim-provenance", entry: id(e),
+               detail: "names an event without binding it" });
     }
   }
 

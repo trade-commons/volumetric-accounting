@@ -39,6 +39,15 @@ export interface AttributeRule {
   readonly apportionment: Apportionment;
   /** The unit this attribute is counted in, which need not be the material's. */
   readonly unit: string;
+  /**
+   * Where this rule comes from.
+   *
+   * A scheme says how its own entitlement may be allocated; a facility
+   * operating under it has no latitude. Citing the criterion makes the
+   * declaration a checkable claim about which rule applies rather than a
+   * preference, which is what it would read as otherwise.
+   */
+  readonly referenceCriteria?: string;
 }
 
 export interface EvidenceRef {
@@ -49,6 +58,19 @@ export interface EvidenceRef {
   readonly mediaType?: string;
   readonly retrievedAt?: string;
   readonly issuer?: string;
+}
+
+/**
+ * A document this entry depends on, bound by digest.
+ *
+ * The identifier says where to look and the digest says what was meant. Without
+ * the digest a passport can be reissued at the same address with a different
+ * fraction, and every figure derived from it changes underneath the entry that
+ * relied on it.
+ */
+export interface DocumentRef {
+  readonly id: string;
+  readonly digestMultibase: string;
 }
 
 export interface ParentRef {
@@ -97,6 +119,10 @@ export interface Entry {
   readonly counterparty?: string;
   readonly shipmentId?: string;
   readonly reason?: LossReason;
+  /** The passport this entry takes its qualities from, bound by digest. */
+  readonly passport?: DocumentRef;
+  /** The movement this entry accompanies, bound the same way. Absent without one. */
+  readonly event?: DocumentRef;
   readonly evidence?: readonly EvidenceRef[];
   readonly nonce?: string;
   /** Declarations, on `period-open` only. */
@@ -132,6 +158,54 @@ export const QUANTIFIED: ReadonlySet<EntryType> = new Set([
 export class EntryError extends Error {}
 
 /** Structural checks, before anything is hashed. */
+/**
+ * The attributed quantity, from the passport's fraction and the volume moved.
+ *
+ * Derived rather than asserted, so that anybody holding both documents can
+ * recompute it. The register still has to materialise the figure, because a sum
+ * tree has to sum something, but it materialises this.
+ */
+export function attributedQuantity(fraction: number, volume: number): number {
+  if (!(fraction >= 0 && fraction <= 1)) {
+    throw new EntryError(`a mass fraction of ${fraction} is not a fraction`);
+  }
+  if (!(volume >= 0) || !Number.isFinite(volume)) {
+    throw new EntryError(`a volume of ${volume} cannot carry a claim`);
+  }
+  return Math.round(fraction * volume * 1e6) / 1e6;
+}
+
+/**
+ * Check an entry's figure against the documents it claims to derive from.
+ *
+ * Returns the discrepancy rather than a boolean, because an auditor wants to
+ * see how far out it is and by what.
+ */
+export function checkDerivation(
+  e: Entry,
+  documents: { readonly passportDigest?: string; readonly eventDigest?: string;
+               readonly fraction?: number; readonly volume?: number },
+): string[] {
+  const out: string[] = [];
+  const where = `${e.register}#${e.sequence}`;
+  if (documents.passportDigest && e.passport
+      && e.passport.digestMultibase !== documents.passportDigest) {
+    out.push(`${where}: binds passport ${e.passport.digestMultibase.slice(0, 12)}, ` +
+             `offered ${documents.passportDigest.slice(0, 12)}: not the document it relied on`);
+  }
+  if (documents.eventDigest && e.event && e.event.digestMultibase !== documents.eventDigest) {
+    out.push(`${where}: binds a different event from the one offered`);
+  }
+  if (documents.fraction !== undefined && documents.volume !== undefined) {
+    const expected = attributedQuantity(documents.fraction, documents.volume);
+    if (Math.abs(expected - (e.quantity ?? 0)) > 1e-6) {
+      out.push(`${where}: carries ${e.quantity}, but ${documents.fraction} of ` +
+               `${documents.volume} is ${expected}`);
+    }
+  }
+  return out;
+}
+
 export function validateEntry(e: Entry): void {
   const where = `${e.register}#${e.sequence}`;
   if (!Number.isInteger(e.sequence) || e.sequence < 1) {
@@ -145,6 +219,17 @@ export function validateEntry(e: Entry): void {
       throw new EntryError(`${where}: negative quantity, which could cancel a sibling subtree`);
     }
     if (!e.unit) throw new EntryError(`${where}: a quantity without a unit means nothing`);
+  }
+  if (e.type === "allocation" && e.attribute.length > 0 && !e.passport) {
+    throw new EntryError(
+      `${where}: allocates a claim without naming the passport it comes from. ` +
+      `A quality is a statement about a product, not about this entry.`);
+  }
+  if (e.passport && !e.passport.digestMultibase) {
+    throw new EntryError(`${where}: a passport reference without a digest can be substituted`);
+  }
+  if (e.event && !e.event.digestMultibase) {
+    throw new EntryError(`${where}: an event reference without a digest can be substituted`);
   }
   if (e.type === "allocation" && !e.counterparty) {
     throw new EntryError(`${where}: an allocation assigns entitlement, so it names a counterparty`);

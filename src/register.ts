@@ -14,9 +14,10 @@ import { statement, type HeadStatement } from "./head.js";
 import { buildSumTree, leafDigest, leafNonce, sumInclusionProof,
          type SumNode } from "./sumtree.js";
 import { check, materialBalance, attributeBalance, type Finding } from "./balance.js";
-import { hashableEntry, validateEntry, TERMINAL,
+import { attributedQuantity, hashableEntry, validateEntry, TERMINAL,
          type AttributeRule, type Entry, type EntryType, type EvidenceRef,
-         type ListContent, type LossReason, type ParentRef } from "./entry.js";
+         type DocumentRef, type ListContent, type LossReason,
+         type ParentRef } from "./entry.js";
 import type { Signer } from "./crypto.js";
 
 export class RefusedError extends Error {
@@ -281,11 +282,20 @@ export class Register {
     });
   }
 
-  /** 4. Allocate: assign entitlement to a counterparty. */
+  /**
+   * 4. Allocate: assign entitlement to a counterparty.
+   *
+   * An allocation carrying a claim has to name the passport the claim comes
+   * from, because a quality is a statement about a product rather than about
+   * this entry. Use `allocateDerived` where the figure should come out of the
+   * passport's fraction rather than being passed in.
+   */
   allocate(a: Common & {
     readonly counterparty: string;
     readonly shipmentId?: string;
     readonly from?: readonly ParentRef[];
+    readonly passport?: DocumentRef;
+    readonly event?: DocumentRef;
   }): Entry {
     const attribute = a.attribute ?? [];
     const parent = a.from ?? this.#draw(attribute, a.quantity, "allocate");
@@ -293,9 +303,44 @@ export class Register {
       type: "allocation", attribute, quantity: a.quantity, parent,
       counterparty: a.counterparty, ...rest(a),
       ...(a.shipmentId ? { shipmentId: a.shipmentId } : {}),
+      ...(a.passport ? { passport: a.passport } : {}),
+      ...(a.event ? { event: a.event } : {}),
     });
     this.#secrets.set(e.sequence, this.#random(32));
     return e;
+  }
+
+  /**
+   * Allocate the attributed share of a movement, derived from the passport.
+   *
+   * The volume is what moved; the fraction is what the passport says of the
+   * product. The attributed figure is their product, so it is recomputable by
+   * anybody holding both documents rather than being a number only this
+   * facility knows.
+   */
+  allocateDerived(a: {
+    readonly attribute: string;
+    readonly volume: number;
+    readonly fraction: number;
+    readonly unit?: string;
+    readonly massBasis?: string;
+    readonly counterparty: string;
+    readonly shipmentId?: string;
+    readonly passport: DocumentRef;
+    readonly event?: DocumentRef;
+    readonly evidence?: readonly EvidenceRef[];
+  }): Entry {
+    return this.allocate({
+      attribute: [a.attribute],
+      quantity: attributedQuantity(a.fraction, a.volume),
+      counterparty: a.counterparty,
+      passport: a.passport,
+      ...(a.unit ? { unit: a.unit } : {}),
+      ...(a.massBasis ? { massBasis: a.massBasis } : {}),
+      ...(a.shipmentId ? { shipmentId: a.shipmentId } : {}),
+      ...(a.event ? { event: a.event } : {}),
+      ...(a.evidence ? { evidence: a.evidence } : {}),
+    });
   }
 
   /** 5. Divide: split one holding into two, which keeps holdings a set. */

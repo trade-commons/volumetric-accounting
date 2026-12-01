@@ -8,6 +8,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { generateKeyPair, signerFor, staticResolver } from "../src/crypto.js";
 import { countersign, signHead, statement } from "../src/head.js";
 import { Register } from "../src/register.js";
@@ -28,6 +29,20 @@ const key = generateKeyPair(`${REG}#log-signing`);
 const wk = generateKeyPair("did:webvh:witness.example.th:aggregator#sig-2026");
 const resolve = staticResolver([key, wk]);
 
+/**
+ * A passport reference, as every claim-bearing allocation now needs one.
+ *
+ * The digest is what matters: it is the difference between naming a document
+ * and binding it, and binding it is what stops a fraction being changed
+ * afterwards.
+ */
+function passportFor(batch: string): { id: string; digestMultibase: string } {
+  return {
+    id: `https://smelter.example.th/dpp/${batch}`,
+    digestMultibase: "z" + createHash("sha256").update(batch).digest("hex").slice(0, 44),
+  };
+}
+
 function quarter() {
   let t = 0, r = 0;
   const reg = new Register({
@@ -43,7 +58,7 @@ function quarter() {
   heads.push(sign(reg));
   for (const q of [9, 171, 140, 100, 120, 80, 150, 100]) {
     reg.allocate({ attribute: [CERT], quantity: q, unit: "TNE", massBasis: "contained-dry",
-                   counterparty: `did:web:buyer-${q}.example` });
+                   counterparty: `did:web:buyer-${q}.example`, passport: passportFor(`b-${q}`) });
   }
   heads.push(sign(reg));
   reg.expire({ attribute: [CERT], quantity: 12, unit: "TNE" });
@@ -62,7 +77,7 @@ test("an honest quarter passes every check", () => {
   const report = audit(auditInputFrom(reg, heads), resolve);
   assert.deepEqual(report.findings, [], JSON.stringify(report.findings, null, 1));
   assert.ok(report.ok);
-  assert.equal(report.checksRun.length, 15);
+  assert.equal(report.checksRun.length, 16);
 });
 
 /** Hand the auditor a copy with one entry's quantity edited after the fact. */
@@ -170,7 +185,8 @@ test("a holding left dangling at close is reported", () => {
   });
   reg.openPeriod({ rules: RULES, balancingPeriod: { from: "a", to: "b" } });
   reg.receive({ attribute: [CERT], quantity: 100, unit: "TNE" });
-  reg.allocate({ attribute: [CERT], quantity: 60, unit: "TNE", counterparty: "did:web:x.example" });
+  reg.allocate({ attribute: [CERT], quantity: 60, unit: "TNE",
+                 counterparty: "did:web:x.example", passport: passportFor("b") });
   reg.closePeriod();                       // 40 t neither allocated nor expired
   const report = audit(auditInputFrom(reg, [sign(reg)]), resolve);
   assert.ok(report.findings.some((x) => x.invariant === "unresolved-holdings"

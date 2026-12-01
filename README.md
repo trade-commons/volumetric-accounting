@@ -22,7 +22,7 @@ pnpm build
 | `hash` | SHA-256 with leaf and node domain separation, and the salted leaf hash |
 | `log` | The log tree: inclusion proofs, consistency proofs, and the folds that verify them |
 | `sumtree` | The quantity-carrying tree: leaf digests, derived per-rewrite nonces, and the fold that yields a total |
-| `entry` | The entry model, the eleven types, and the structural checks that run before anything is hashed |
+| `entry` | The entry model, the eleven types, the document bindings, and the structural checks that run before anything is hashed |
 | `balance` | Material and per-attribute balances, and the invariants one book can be checked against alone |
 | `crypto` | A signer and verifier interface, with Ed25519 over node's own crypto for tests and the sandbox |
 | `head` | The signed head, countersignatures, and verification that reports forged proofs rather than ignoring them |
@@ -118,6 +118,27 @@ other, while a lazy one signs both and has guaranteed nothing.
 Signing sits behind an interface because the toolkit signs through `vckit` in production and should
 not reimplement primitives. Ed25519 over node's own crypto is included so the library can be tested
 and the sandbox can run.
+
+## Where a claim comes from
+
+An allocation carrying a claim has to name the passport the claim comes from, and bind it by digest.
+A quality is a statement about a product; a register that asserted one independently would be
+duplicating the passport, and duplications diverge.
+
+The attributed figure is then derived — `attributedQuantity(fraction, volume)` — so anybody holding
+the passport and the event can recompute it. The register still materialises it, because a sum tree
+has to sum something, but what it materialises is a derivation rather than a number only the facility
+knows.
+
+The digest is the whole of the binding. `checkDerivation` reports what a substituted passport looks
+like: a digest that does not match the one the entry relied on, and a figure that no longer follows
+from the fraction. The entry is a leaf under a witnessed head, so a substitution contradicts the
+facility's own book rather than merely the buyer's copy.
+
+`AttributeRule` carries `referenceCriteria` for the same reason in the other direction. A scheme says
+how its own entitlement may be allocated and a facility operating under it has no latitude, so the
+rule is cited rather than chosen and the declaration becomes a checkable claim about which rule
+applies.
 
 ## What a single book can and cannot prove
 

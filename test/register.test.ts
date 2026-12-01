@@ -7,6 +7,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { generateKeyPair, signerFor } from "../src/crypto.js";
 import { Register, RefusedError } from "../src/register.js";
 import { foldSum, verifySum, buildSumTree, leafDigest, leafNonce } from "../src/sumtree.js";
@@ -35,6 +36,20 @@ function makeRegister(): Register {
   });
 }
 
+/**
+ * A passport reference, as every claim-bearing allocation now needs one.
+ *
+ * The digest is what matters: it is the difference between naming a document
+ * and binding it, and binding it is what stops a fraction being changed
+ * afterwards.
+ */
+function passportFor(batch: string): { id: string; digestMultibase: string } {
+  return {
+    id: `https://smelter.example.th/dpp/${batch}`,
+    digestMultibase: "z" + createHash("sha256").update(batch).digest("hex").slice(0, 44),
+  };
+}
+
 function quarter(): Register {
   const reg = makeRegister();
   reg.openPeriod({
@@ -54,7 +69,7 @@ function quarter(): Register {
                  reason: "process-loss" });
   for (const q of [9, 171, 140, 100, 120, 80, 150, 100]) {
     reg.allocate({ attribute: [CERT], quantity: q, unit: "TNE", massBasis: "contained-dry",
-                   counterparty: `did:web:buyer-${q}.example` });
+                   counterparty: `did:web:buyer-${q}.example`, passport: passportFor(`b-${q}`) });
   }
   reg.allocate({ attribute: [], quantity: 441, unit: "TNE", massBasis: "contained-dry",
                  counterparty: "did:web:various.example" });
@@ -65,17 +80,22 @@ test("nothing ships before there is a holding to draw it from", () => {
   const reg = makeRegister();
   reg.openPeriod({ rules: RULES, balancingPeriod: { from: "a", to: "b" } });
   assert.throws(
-    () => reg.allocate({ attribute: [CERT], quantity: 9, unit: "TNE",
-                         counterparty: "did:web:buyer.example" }),
+    () => reg.allocate({
+      attribute: [CERT], quantity: 9, unit: "TNE",
+      counterparty: "did:web:buyer.example", passport: passportFor("b"),
+    }),
     (e: unknown) => e instanceof RefusedError && e.invariant === "allocation-bound"
       && /Nothing ships until there is a holding/.test(e.message),
   );
   reg.receive({ attribute: [CERT], quantity: 9, unit: "TNE" });
-  assert.doesNotThrow(() => reg.allocate({ attribute: [CERT], quantity: 9, unit: "TNE",
-                                           counterparty: "did:web:buyer.example" }));
-  assert.throws(() => reg.allocate({ attribute: [CERT], quantity: 0.1, unit: "TNE",
-                                     counterparty: "did:web:buyer.example" }), RefusedError,
-    "and the holding is now spent");
+  assert.doesNotThrow(() => reg.allocate({
+    attribute: [CERT], quantity: 9, unit: "TNE",
+    counterparty: "did:web:buyer.example", passport: passportFor("b"),
+  }));
+  assert.throws(() => reg.allocate({
+    attribute: [CERT], quantity: 0.1, unit: "TNE",
+    counterparty: "did:web:buyer.example", passport: passportFor("b"),
+  }), RefusedError, "and the holding is now spent");
 });
 
 test("the quarter balances exactly as the whiteboard says", () => {
@@ -173,6 +193,7 @@ test("a terminal entry cannot be drawn on, and a period opens once", () => {
   const loss = reg.entries.find((e) => e.type === "loss")!;
   assert.throws(() => reg.allocate({
     attribute: [CERT], quantity: 1, unit: "TNE", counterparty: "did:web:x.example",
+    passport: passportFor("b"),
     from: [{ entry: `${REG}#${loss.sequence}`, quantity: 1 }],
   }), (e: unknown) => e instanceof RefusedError && e.invariant === "terminal-acquittal");
   assert.throws(() => reg.openPeriod({ rules: RULES, balancingPeriod: { from: "a", to: "b" } }),
@@ -183,7 +204,7 @@ test("customer X's 180 tonnes is refused, not recorded and caught later", () => 
   const reg = quarter();
   assert.throws(() => reg.allocate({
     attribute: [CERT], quantity: 180, unit: "TNE", massBasis: "contained-dry",
-    counterparty: "did:web:customer-x.example",
+    counterparty: "did:web:customer-x.example", passport: passportFor("b"),
   }), (e: unknown) => e instanceof RefusedError && /12 available/.test(e.message));
   assert.deepEqual(reg.findings(), [], "and the book is still clean");
 });
