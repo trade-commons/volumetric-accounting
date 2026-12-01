@@ -1,0 +1,137 @@
+/**
+ * The entry model.
+ *
+ * An entry is a small object carrying one accounting fact and references
+ * upward. Every entry in every book has the same shape; most fields are absent
+ * on most types.
+ */
+import type { Json } from "./canonical.js";
+
+export type EntryType =
+  | "period-open"
+  | "genesis"      // origination: the attribute is created here, bounded by an assessment
+  | "capacity"     // an assessed ceiling on throughput, across every attribute at once
+  | "inbound"
+  | "allocation"
+  | "acquittal"    // terminal: quantification stops here
+  | "loss"         // terminal, never allocatable
+  | "expiry"
+  | "correction"
+  | "sum-root"         // public by rule
+  | "list-commitment"; // public by rule
+
+/** Why a quantity left without being transferred to anybody. */
+export type LossReason =
+  | "process-loss" | "assay-revision" | "weighbridge-difference" | "spillage" | "other";
+
+/** A quality is either a share of the material or a quantity attached to it. */
+export type AttributeKind = "mass-share" | "burden";
+export type Direction = "benefit" | "burden";
+export type CustodyModel = "segregated" | "mass-balance" | "controlled-blending";
+export type Apportionment = "elective" | "proportional" | "causal";
+
+export interface AttributeRule {
+  readonly attribute: string;
+  readonly kind: AttributeKind;
+  readonly direction: Direction;
+  readonly custodyModel: CustodyModel;
+  readonly apportionment: Apportionment;
+  /** The unit this attribute is counted in, which need not be the material's. */
+  readonly unit: string;
+}
+
+export interface EvidenceRef {
+  readonly role: "despatch-advice" | "weighbridge-ticket" | "assay-certificate"
+    | "assessment" | "event" | "other";
+  readonly digestMultibase: string;
+  readonly locator?: string;
+  readonly mediaType?: string;
+  readonly retrievedAt?: string;
+  readonly issuer?: string;
+}
+
+export interface ParentRef {
+  readonly entry: string;
+  readonly quantity: number;
+}
+
+export interface Entry {
+  readonly type: EntryType;
+  readonly register: string;
+  readonly sequence: number;
+  readonly recordedAt: string;
+  /** The set of qualities this quantity carries; empty for plain material. */
+  readonly attribute: readonly string[];
+  readonly quantity?: number;
+  readonly unit?: string;
+  readonly massBasis?: string;
+  readonly parent?: readonly ParentRef[];
+  readonly derivedFrom?: string;
+  readonly sourceAssessment?: string;
+  readonly counterparty?: string;
+  readonly shipmentId?: string;
+  readonly reason?: LossReason;
+  readonly evidence?: readonly EvidenceRef[];
+  readonly nonce?: string;
+  /** Declarations, on `period-open` only. */
+  readonly rules?: readonly AttributeRule[];
+  readonly balancingPeriod?: { readonly from: string; readonly to: string };
+  readonly witnesses?: readonly string[];
+  readonly sumRootSchedule?: "period-close" | "fixed-interval";
+  readonly emissionsMethod?: "location-based" | "market-based";
+}
+
+/** Entry types that reduce a holding without transferring it to a counterparty. */
+export const TERMINAL: ReadonlySet<EntryType> = new Set(["acquittal", "loss", "expiry"]);
+
+/** Entry types whose content is public by rule. */
+export const PUBLIC: ReadonlySet<EntryType> = new Set(["sum-root", "list-commitment"]);
+
+/** Entry types that move a quantity and therefore need one. */
+export const QUANTIFIED: ReadonlySet<EntryType> = new Set([
+  "genesis", "inbound", "allocation", "acquittal", "loss", "expiry", "correction",
+]);
+
+export class EntryError extends Error {}
+
+/** Structural checks, before anything is hashed. */
+export function validateEntry(e: Entry): void {
+  const where = `${e.register}#${e.sequence}`;
+  if (!Number.isInteger(e.sequence) || e.sequence < 1) {
+    throw new EntryError(`${where}: sequence must be a positive integer`);
+  }
+  if (QUANTIFIED.has(e.type)) {
+    if (typeof e.quantity !== "number" || !Number.isFinite(e.quantity)) {
+      throw new EntryError(`${where}: a ${e.type} needs a finite quantity`);
+    }
+    if (e.quantity < 0) {
+      throw new EntryError(`${where}: negative quantity, which could cancel a sibling subtree`);
+    }
+    if (!e.unit) throw new EntryError(`${where}: a quantity without a unit means nothing`);
+  }
+  if (e.type === "allocation" && !e.counterparty) {
+    throw new EntryError(`${where}: an allocation assigns entitlement, so it names a counterparty`);
+  }
+  if (e.type === "inbound" && e.parent?.length) {
+    throw new EntryError(`${where}: an inbound creates a holding and draws down nothing`);
+  }
+  if (e.type === "loss" && !e.reason) {
+    throw new EntryError(`${where}: a loss states why, or a recovery rate cannot be read from the book`);
+  }
+  if (e.type === "period-open" && !e.rules?.length) {
+    throw new EntryError(`${where}: a period declares its rules, none of which can be inferred later`);
+  }
+  for (const p of e.parent ?? []) {
+    if (!(p.quantity > 0)) throw new EntryError(`${where}: drawdown on ${p.entry} must be positive`);
+  }
+  const seen = new Set(e.attribute);
+  if (seen.size !== e.attribute.length) {
+    throw new EntryError(`${where}: an attribute is repeated`);
+  }
+}
+
+/** The object that gets canonicalised and hashed: the entry without its nonce. */
+export function hashableEntry(e: Entry): Json {
+  const { nonce: _nonce, ...rest } = e;
+  return JSON.parse(JSON.stringify(rest)) as Json;
+}
