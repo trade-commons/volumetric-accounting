@@ -78,19 +78,26 @@ export function verifyProof(s: HeadStatement, proof: Proof, resolve: ResolveKey)
 export interface HeadCheck {
   readonly signedByRegister: boolean;
   readonly validWitnesses: string[];
+  /** Signatures that are present and wrong, which is an attack. */
   readonly invalidWitnesses: string[];
+  /** Signatures that could not be checked because the key did not resolve. */
+  readonly unresolvedWitnesses: string[];
 }
 
 export function verifyHead(head: Head, resolve: ResolveKey): HeadCheck {
   const valid: string[] = [];
   const invalid: string[] = [];
+  const unresolved: string[] = [];
   for (const p of head.witnessProofs) {
-    (verifyProof(head, p, resolve) ? valid : invalid).push(p.verificationMethod);
+    if (!resolve(p.verificationMethod)) unresolved.push(p.verificationMethod);
+    else if (verifyProof(head, p, resolve)) valid.push(p.verificationMethod);
+    else invalid.push(p.verificationMethod);
   }
   return {
     signedByRegister: verifyProof(head, head.proof, resolve),
     validWitnesses: valid,
     invalidWitnesses: invalid,
+    unresolvedWitnesses: unresolved,
   };
 }
 

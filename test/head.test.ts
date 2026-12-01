@@ -142,3 +142,14 @@ test("a forged witness proof is reported, not merely ignored", () => {
   assert.deepEqual(check.validWitnesses, []);
   assert.deepEqual(check.invalidWitnesses, [wA.verificationMethod]);
 });
+
+test("a key that does not resolve is unresolved, not forged", () => {
+  const s = headAt(20);
+  const unknown = generateKeyPair("did:web:somebody-else.example#sig");
+  const head = countersign(signHead(s, signerFor(smelter)),
+                           new LazyWitness(signerFor(unknown)).countersign(s));
+  const check = verifyHead(head, resolve);
+  assert.deepEqual(check.invalidWitnesses, [], "nothing here is an attack");
+  assert.deepEqual(check.unresolvedWitnesses, [unknown.verificationMethod]);
+  assert.equal(check.signedByRegister, true, "and the register's own signature still stands");
+});

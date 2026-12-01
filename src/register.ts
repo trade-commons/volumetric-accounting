@@ -66,7 +66,6 @@ export class Register {
   #now: () => string;
   #random: (n: number) => Uint8Array;
   #signer: Signer;
-  #sumRootVersion = 0;
 
   constructor(opts: RegisterOptions) {
     this.id = opts.register;
@@ -363,11 +362,11 @@ export class Register {
     if (this.#entries.some((e) => e.type === "period-close")) {
       throw new RefusedError("append-only", "this period is already closed");
     }
-    this.#sumRootVersion += 1;
+    const version = this.#nextSumRootVersion();
 
     const sumRoots: Entry[] = [];
     for (const [attribute, rule] of this.rules) {
-      const built = this.sumTree(attribute);
+      const built = this.sumTree(attribute, version);
       if (!built) continue;
       sumRoots.push(this.#append({
         type: "sum-root",
@@ -375,7 +374,7 @@ export class Register {
         quantity: built.root.quantity,
         unit: rule.unit,
         sumRoot: {
-          version: this.#sumRootVersion,
+          version,
           root: toHex(built.root.hash),
           total: built.root.quantity,
           leafCount: built.leaves.length,
@@ -427,7 +426,21 @@ export class Register {
 
   // -------------------------------------------------------------- the sum tree
   /** The sum tree for one attribute, over its allocations in log order. */
-  sumTree(attribute: string): {
+  /**
+   * The version a published sum root carries, read back from the entries.
+   *
+   * Kept as a derivation rather than a counter because a counter does not
+   * survive a reload, and a sum tree rebuilt at the wrong version produces
+   * digests that do not open and a path that folds to nothing.
+   */
+  #currentSumRootVersion(): number {
+    return this.#entries.reduce(
+      (v, e) => (e.type === "sum-root" && e.sumRoot ? Math.max(v, e.sumRoot.version) : v), 0);
+  }
+
+  #nextSumRootVersion(): number { return this.#currentSumRootVersion() + 1; }
+
+  sumTree(attribute: string, atVersion?: number): {
     readonly leaves: SumNode[];
     readonly root: SumNode;
     readonly mapping: { leaf: number; sequence: number }[];
@@ -436,13 +449,14 @@ export class Register {
   } | undefined {
     const rule = this.rules.get(attribute);
     if (!rule) return undefined;
+    const version = atVersion ?? Math.max(this.#currentSumRootVersion(), 1);
     const allocations = this.#entries.filter(
       (e) => e.type === "allocation" && e.attribute.includes(attribute));
     if (allocations.length === 0) return undefined;
-    const scope = `${attribute}/${this.#sumRootVersion}`;
+    const scope = `${attribute}/${version}`;
     const digests = allocations.map((e) => {
       const secret = this.#secrets.get(e.sequence) ?? new Uint8Array(32);
-      return leafDigest(leafNonce(secret, this.#sumRootVersion),
+      return leafDigest(leafNonce(secret, version),
                         { sequence: e.sequence, quantity: e.quantity ?? 0 }, scope);
     });
     const leaves: SumNode[] = allocations.map((e, i) => ({
@@ -454,8 +468,9 @@ export class Register {
     };
   }
 
-  sumProofFor(attribute: string, sequence: number): { leaf: SumNode; index: number; proof: SumNode[] } | undefined {
-    const built = this.sumTree(attribute);
+  sumProofFor(attribute: string, sequence: number, atVersion?: number):
+    { leaf: SumNode; index: number; proof: SumNode[] } | undefined {
+    const built = this.sumTree(attribute, atVersion);
     if (!built) return undefined;
     const index = built.mapping.findIndex((m) => m.sequence === sequence);
     if (index < 0) return undefined;

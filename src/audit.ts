@@ -96,6 +96,9 @@ export function audit(input: AuditInput, resolve: ResolveKey): AuditReport {
     for (const bad of v.invalidWitnesses) {
       f.push({ invariant: "witness-signatures", detail: `the head at size ${h.treeSize} carries a forged proof from ${bad}` });
     }
+    for (const unknown of v.unresolvedWitnesses) {
+      f.push({ invariant: "witness-signatures", detail: `the head at size ${h.treeSize} carries a proof from ${unknown}, whose key did not resolve, so it could not be checked` });
+    }
   }
 
   const bySize = new Map<number, Set<string>>();
