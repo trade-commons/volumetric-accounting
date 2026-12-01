@@ -36,10 +36,16 @@ That is the library. What follows is the facility node that runs it.
 ## The audit pass
 
 `audit` takes raw material rather than a live register, on purpose: an auditor is handed a copy, and
-a copy can be malformed in ways a register would have refused to create. Fifteen checks over
-structure, arithmetic, duplicates and time, every entry recomputed rather than a sample tested.
+a copy can be malformed in ways a register would have refused to create. Sixteen checks over
+structure, arithmetic, duplicates, provenance and time, every entry recomputed rather than a sample
+tested.
 
-Two of them are worth singling out.
+Two of them are worth singling out, and two are scoped in ways worth saying out loud.
+
+Idempotency on a shipment identifier holds per scope, since one movement writes a claimed line, an
+unclaimed line and a burden in its own unit. And holdings undrawn at period close are reported for
+benefit entitlement only: material still in the warehouse at quarter end is a going concern, and a
+burden is not entitlement, so reporting either would make every real book fail.
 
 **The trajectory check.** Walking the entries in order and tracking what was held at each one catches
 a breach that was corrected before the close — a facility that allocated 250 tonnes against 100 and
@@ -134,6 +140,14 @@ The digest is the whole of the binding. `checkDerivation` reports what a substit
 like: a digest that does not match the one the entry relied on, and a figure that no longer follows
 from the fraction. The entry is a leaf under a witnessed head, so a substitution contradicts the
 facility's own book rather than merely the buyer's copy.
+
+`allocateDerived` writes two entries where the fraction is less than one: the claimed share, and the
+rest of the volume with no attribute on it. Three hundred tonnes leaving the gate is three hundred
+tonnes gone whatever share of it carries a claim, and an entry recording only the attributed part
+would leave the facility appearing to hold stock it has shipped. The draw is tier-first, so the
+claimed part comes out of certified holdings and the remainder out of uncertified, which is what mass
+balance means here. `receiveDerived` is the mirror of it, and takes both upstream references so
+neither of the buyer's lines reads as the same delivery counted twice.
 
 `AttributeRule` carries `referenceCriteria` for the same reason in the other direction. A scheme says
 how its own entitlement may be allocated and a facility operating under it has no latitude, so the

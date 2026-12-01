@@ -35,6 +35,16 @@ export interface RegisterOptions {
   readonly random?: (bytes: number) => Uint8Array;
 }
 
+/**
+ * One movement, recorded as the share that carries a claim and the rest.
+ *
+ * The remainder is absent only where the whole volume is claimed.
+ */
+export interface DerivedAllocation {
+  readonly claim: Entry;
+  readonly remainder?: Entry;
+}
+
 /** What a holding has left after everything drawn against it. */
 export interface Holding {
   readonly entry: Entry;
@@ -311,12 +321,20 @@ export class Register {
   }
 
   /**
-   * Allocate the attributed share of a movement, derived from the passport.
+   * Allocate a movement, with the claimed share derived from the passport.
    *
    * The volume is what moved; the fraction is what the passport says of the
    * product. The attributed figure is their product, so it is recomputable by
    * anybody holding both documents rather than being a number only this
    * facility knows.
+   *
+   * One movement, two entries, where the fraction is less than one. Three
+   * hundred tonnes leaving the gate is three hundred tonnes gone whatever
+   * share of it carries a claim, so the rest of the volume is allocated
+   * without the claim rather than left out of the book. The material balance
+   * then sees the volume and the attribute balance sees the claim, and the
+   * draw takes the certified stock for the claimed part and uncertified stock
+   * for the remainder, which is what mass balance means.
    */
   allocateDerived(a: {
     readonly attribute: string;
@@ -329,10 +347,9 @@ export class Register {
     readonly passport: DocumentRef;
     readonly event?: DocumentRef;
     readonly evidence?: readonly EvidenceRef[];
-  }): Entry {
-    return this.allocate({
-      attribute: [a.attribute],
-      quantity: attributedQuantity(a.fraction, a.volume),
+  }): DerivedAllocation {
+    const quantity = attributedQuantity(a.fraction, a.volume);
+    const common = {
       counterparty: a.counterparty,
       passport: a.passport,
       ...(a.unit ? { unit: a.unit } : {}),
@@ -340,7 +357,49 @@ export class Register {
       ...(a.shipmentId ? { shipmentId: a.shipmentId } : {}),
       ...(a.event ? { event: a.event } : {}),
       ...(a.evidence ? { evidence: a.evidence } : {}),
+    };
+    const claim = this.allocate({ ...common, attribute: [a.attribute], quantity });
+    const rest = round(a.volume - quantity);
+    if (rest <= 1e-9) return { claim };
+    return { claim, remainder: this.allocate({ ...common, attribute: [], quantity: rest }) };
+  }
+
+  /**
+   * Receive a movement, recording the volume and the share that carries a claim.
+   *
+   * The mirror of `allocateDerived`, and split the same way for the same
+   * reason: a buyer that recorded only the attributed figure would have a
+   * material balance short by the uncertified part of every delivery.
+   */
+  receiveDerived(a: {
+    readonly attribute: string;
+    readonly volume: number;
+    readonly fraction: number;
+    readonly unit?: string;
+    readonly massBasis?: string;
+    readonly derivedFrom?: string;
+    /** The seller's own remainder entry, since each line points at its source. */
+    readonly remainderFrom?: string;
+    readonly shipmentId?: string;
+    readonly evidence?: readonly EvidenceRef[];
+  }): DerivedAllocation {
+    const quantity = attributedQuantity(a.fraction, a.volume);
+    const common = {
+      ...(a.unit ? { unit: a.unit } : {}),
+      ...(a.massBasis ? { massBasis: a.massBasis } : {}),
+      ...(a.shipmentId ? { shipmentId: a.shipmentId } : {}),
+      ...(a.evidence ? { evidence: a.evidence } : {}),
+    };
+    const claim = this.receive({
+      ...common, attribute: [a.attribute], quantity,
+      ...(a.derivedFrom ? { derivedFrom: a.derivedFrom } : {}),
     });
+    const rest = round(a.volume - quantity);
+    if (rest <= 1e-9) return { claim };
+    const from = a.remainderFrom ?? a.derivedFrom;
+    return { claim, remainder: this.receive({
+      ...common, attribute: [], quantity: rest, ...(from ? { derivedFrom: from } : {}),
+    }) };
   }
 
   /** 5. Divide: split one holding into two, which keeps holdings a set. */

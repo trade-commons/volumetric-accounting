@@ -220,3 +220,79 @@ test("the head moves with every entry and the root changes with it", () => {
   assert.notEqual(first.root, second.root);
   assert.ok(fromHex(second.root).length === 32);
 });
+
+test("a partly claimed movement is two entries, and the volume is all there", () => {
+  // The case the whole model turns on. Three hundred tonnes of cathode leave
+  // the gate and two thirds of the batch carries the claim. If the book
+  // recorded only the attributed two hundred, the facility would appear to
+  // still hold a hundred tonnes it has shipped.
+  const reg = makeRegister();
+  reg.openPeriod({
+    rules: RULES,
+    balancingPeriod: { from: "2026-01-01T00:00:00Z", to: "2026-03-31T23:59:59Z" },
+  });
+  reg.receive({ attribute: [CERT], quantity: 200, unit: "TNE", massBasis: "contained-dry",
+                derivedFrom: "did:webvh:registry.example.cl:mine-a#4" });
+  reg.receive({ attribute: [], quantity: 150, unit: "TNE", massBasis: "contained-dry" });
+
+  const { claim, remainder } = reg.allocateDerived({
+    attribute: CERT, volume: 300, fraction: 2 / 3, unit: "TNE",
+    massBasis: "contained-dry", counterparty: "did:web:buyer.example.jp",
+    shipmentId: "urn:uuid:split", passport: passportFor("cathode-q1"),
+  });
+  assert.equal(claim.quantity, 200);
+  assert.ok(remainder, "the unclaimed part of the volume is an entry too");
+  assert.equal(remainder.quantity, 100);
+  assert.deepEqual(remainder.attribute, []);
+  assert.equal(remainder.shipmentId, claim.shipmentId, "one shipment, two lines");
+
+  const material = reg.material();
+  assert.equal(material.allocated, 300, "the full volume left the facility");
+  assert.equal(reg.attribute(CERT).allocated, 200, "and the claim was only on part of it");
+  assert.equal(material.closing, 50);
+  assert.equal(reg.attribute(CERT).closing, 0, "the certified stock is spent exactly");
+  assert.deepEqual(reg.findings(), [], "and the book closes");
+
+  // The draw is tier-first, so the claimed part came out of certified stock
+  // and the remainder out of uncertified. A proportional draw would have eaten
+  // certified tonnes to cover an unclaimed sale.
+  const drawn = (e: typeof claim) => (e.parent ?? []).map((p) => p.entry);
+  assert.ok(drawn(claim).every((id) => id.endsWith("#2")));
+  assert.ok(drawn(remainder).every((id) => id.endsWith("#3")));
+});
+
+test("a fully claimed movement stays one entry", () => {
+  const reg = makeRegister();
+  reg.openPeriod({
+    rules: RULES,
+    balancingPeriod: { from: "2026-01-01T00:00:00Z", to: "2026-03-31T23:59:59Z" },
+  });
+  reg.receive({ attribute: [CERT], quantity: 100, unit: "TNE", massBasis: "contained-dry",
+                derivedFrom: "did:webvh:registry.example.cl:mine-a#4" });
+  const { claim, remainder } = reg.allocateDerived({
+    attribute: CERT, volume: 100, fraction: 1, unit: "TNE",
+    counterparty: "did:web:buyer.example.jp", passport: passportFor("conc-1"),
+  });
+  assert.equal(claim.quantity, 100);
+  assert.equal(remainder, undefined, "nothing to say about a remainder of nothing");
+});
+
+test("a buyer records the volume it received, not just the claimed share", () => {
+  const reg = makeRegister();
+  reg.openPeriod({
+    rules: RULES,
+    balancingPeriod: { from: "2026-01-01T00:00:00Z", to: "2026-03-31T23:59:59Z" },
+  });
+  const { claim, remainder } = reg.receiveDerived({
+    attribute: CERT, volume: 300, fraction: 2 / 3, unit: "TNE",
+    massBasis: "contained-dry", shipmentId: "urn:uuid:split",
+    derivedFrom: "did:web:smelter.example.th#9",
+    remainderFrom: "did:web:smelter.example.th#10",
+  });
+  assert.equal(claim.quantity, 200);
+  assert.equal(remainder!.quantity, 100);
+  assert.equal(reg.material().inbound, 300);
+  assert.equal(reg.attribute(CERT).inbound, 200);
+  assert.equal(remainder!.derivedFrom, "did:web:smelter.example.th#10",
+    "each line points at the one it came from, so neither reads as the same delivery twice");
+});

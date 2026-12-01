@@ -15,7 +15,7 @@ import { equal, fromHex, leafHash, toHex, type Digest } from "./hash.js";
 import { consistencyProof, treeHash, verifyConsistency } from "./log.js";
 import { verifyHead, type Head } from "./head.js";
 import { buildSumTree, leafDigest, leafNonce, type SumNode } from "./sumtree.js";
-import { check as invariants, type Finding } from "./balance.js";
+import { check as invariants, rulesOf, type Finding } from "./balance.js";
 import { hashableEntry, type Entry } from "./entry.js";
 import type { Register } from "./register.js";
 import type { ResolveKey } from "./crypto.js";
@@ -208,13 +208,22 @@ export function audit(input: AuditInput, resolve: ResolveKey): AuditReport {
     }
   }
 
+  // One shipment is several entries by design: the claimed share of the
+  // volume, the rest of it, and a burden in its own unit. What idempotency
+  // forbids is the same shipment written twice for the same scope, so the key
+  // is the shipment and the attribute set rather than the shipment alone.
   const shipments = new Map<string, string[]>();
   for (const e of entries) {
-    if (e.shipmentId) shipments.set(e.shipmentId, [...(shipments.get(e.shipmentId) ?? []), id(e)]);
+    if (!e.shipmentId) continue;
+    const key = `${e.shipmentId}\u0000${[...e.attribute].sort().join(",")}`;
+    shipments.set(key, [...(shipments.get(key) ?? []), id(e)]);
   }
-  for (const [s, who] of shipments) {
+  for (const [key, who] of shipments) {
     if (who.length > 1) {
-      f.push({ invariant: "duplicate-shipment", detail: `${s} appears on ${who.join(" and ")}, which the idempotency rule should prevent` });
+      const [shipment, scope] = key.split("\u0000");
+      f.push({ invariant: "duplicate-shipment", detail:
+        `${shipment} appears on ${who.join(" and ")} for the same scope ` +
+        `(${scope || "unattributed"}), which the idempotency rule should prevent` });
     }
   }
 
@@ -223,8 +232,16 @@ export function audit(input: AuditInput, resolve: ResolveKey): AuditReport {
     for (const e of entries) for (const p of e.parent ?? []) {
       drawn.set(p.entry, (drawn.get(p.entry) ?? 0) + p.quantity);
     }
+    // Only entitlement is at stake here. Material left in a warehouse at
+    // quarter end is a going concern rather than a finding, and a burden is
+    // not entitlement at all. What is undecided is whether a benefit survives
+    // the period boundary, which is why an undrawn benefit holding is reported
+    // and nothing else is.
+    const benefits = new Set([...rulesOf(entries).values()]
+      .filter((r) => r.direction === "benefit").map((r) => r.attribute));
     for (const e of entries) {
       if (e.type !== "inbound" && e.type !== "genesis") continue;
+      if (!e.attribute.some((a) => benefits.has(a))) continue;
       const left = (e.quantity ?? 0) - (drawn.get(id(e)) ?? 0);
       if (left > 1e-6) {
         f.push({ invariant: "unresolved-holdings", entry: id(e), detail: `${round(left)} still held at close, neither allocated, expired nor carried forward` });
