@@ -1,0 +1,253 @@
+/**
+ * The audit pass.
+ *
+ * Everything here needs entry contents, which is why it is an audit and not
+ * something a counterparty can do. What makes it different from conventional
+ * assurance is coverage rather than depth: the book is append-only, canonical,
+ * committed and dated, so every entry is recomputed rather than a sample
+ * tested, and the cost is a script.
+ *
+ * It takes raw material rather than a live register on purpose. An auditor is
+ * handed a copy, and a copy can be malformed in ways a register would have
+ * refused to create — which is exactly what the audit has to catch.
+ */
+import { equal, fromHex, leafHash, toHex, type Digest } from "./hash.js";
+import { consistencyProof, treeHash, verifyConsistency } from "./log.js";
+import { verifyHead, type Head } from "./head.js";
+import { buildSumTree, leafDigest, leafNonce, type SumNode } from "./sumtree.js";
+import { check as invariants, type Finding } from "./balance.js";
+import { hashableEntry, type Entry } from "./entry.js";
+import type { Register } from "./register.js";
+import type { ResolveKey } from "./crypto.js";
+
+export interface AuditInput {
+  readonly register: string;
+  readonly entries: readonly Entry[];
+  /** Entry sequence to nonce, which an auditor receives with the copy. */
+  readonly nonces: ReadonlyMap<number, Uint8Array>;
+  readonly secrets: ReadonlyMap<number, Uint8Array>;
+  /** Every head the register ever published, in order. */
+  readonly heads: readonly Head[];
+}
+
+export interface AuditReport {
+  readonly register: string;
+  readonly entryCount: number;
+  readonly findings: readonly Finding[];
+  readonly checksRun: readonly string[];
+  readonly ok: boolean;
+}
+
+/** What an auditor is handed when a facility opens its books. */
+export function auditInputFrom(reg: Register, heads: readonly Head[]): AuditInput {
+  const nonces = new Map<number, Uint8Array>();
+  const secrets = new Map<number, Uint8Array>();
+  for (const e of reg.entries) {
+    const n = reg.nonceOf(e.sequence);
+    if (n) nonces.set(e.sequence, n);
+    const s = reg.secretOf(e.sequence);
+    if (s) secrets.set(e.sequence, s);
+  }
+  return { register: reg.id, entries: reg.entries, nonces, secrets, heads };
+}
+
+const CHECKS = [
+  "leaf-recompute", "canonicalisation-stable", "head-folds", "head-chain",
+  "no-equivocation", "witness-signatures", "sequence-gapless", "invariants",
+  "sum-root-total", "leaf-digests", "list-commitment-total", "duplicate-upstream",
+  "duplicate-shipment", "unresolved-holdings", "running-total",
+] as const;
+
+export function audit(input: AuditInput, resolve: ResolveKey): AuditReport {
+  const f: Finding[] = [];
+  const { entries, nonces } = input;
+  const id = (e: Entry) => `${e.register}#${e.sequence}`;
+
+  // --- structure ---------------------------------------------------------
+  const leaves: Digest[] = [];
+  for (const e of entries) {
+    const n = nonces.get(e.sequence);
+    if (!n) {
+      f.push({ invariant: "leaf-recompute", entry: id(e), detail: "no nonce supplied, so the leaf cannot be recomputed" });
+      leaves.push(new Uint8Array(32));
+      continue;
+    }
+    const leaf = leafHash(n, hashableEntry(e));
+    leaves.push(leaf);
+    // Canonicalising twice must give the same bytes, which is the check that
+    // catches a canonicalisation bug before it invalidates a decade of receipts.
+    if (!equal(leaf, leafHash(n, hashableEntry(e)))) {
+      f.push({ invariant: "canonicalisation-stable", entry: id(e), detail: "canonical form is not stable" });
+    }
+  }
+
+  for (const h of input.heads) {
+    if (h.treeSize > entries.length) {
+      f.push({ invariant: "head-folds", detail: `a head claims ${h.treeSize} entries against ${entries.length} supplied` });
+      continue;
+    }
+    if (toHex(treeHash(leaves.slice(0, h.treeSize))) !== h.root) {
+      f.push({ invariant: "head-folds", detail: `the head at size ${h.treeSize} does not fold from the entries` });
+    }
+    const v = verifyHead(h, resolve);
+    if (!v.signedByRegister) {
+      f.push({ invariant: "witness-signatures", detail: `the head at size ${h.treeSize} is not signed by the register` });
+    }
+    for (const bad of v.invalidWitnesses) {
+      f.push({ invariant: "witness-signatures", detail: `the head at size ${h.treeSize} carries a forged proof from ${bad}` });
+    }
+  }
+
+  const bySize = new Map<number, Set<string>>();
+  for (const h of input.heads) {
+    const set = bySize.get(h.treeSize) ?? new Set<string>();
+    set.add(h.root);
+    bySize.set(h.treeSize, set);
+  }
+  for (const [size, roots] of bySize) {
+    if (roots.size > 1) {
+      f.push({ invariant: "no-equivocation", detail: `two roots published at size ${size}: ${[...roots].map((r) => r.slice(0, 12)).join(" and ")}` });
+    }
+  }
+
+  const ordered = [...input.heads].sort((a, b) => a.treeSize - b.treeSize);
+  for (let i = 1; i < ordered.length; i++) {
+    const prev = ordered[i - 1]!;
+    const next = ordered[i]!;
+    if (prev.treeSize === next.treeSize) continue;
+    if (next.treeSize > entries.length) continue;
+    const proof = consistency(leaves, prev.treeSize, next.treeSize);
+    if (!verifyConsistency(prev.treeSize, fromHex(prev.root), next.treeSize, fromHex(next.root), proof)) {
+      f.push({ invariant: "head-chain", detail: `size ${next.treeSize} does not extend ${prev.treeSize}` });
+    }
+  }
+
+  for (let i = 0; i < entries.length; i++) {
+    if (entries[i]!.sequence !== i + 1) {
+      f.push({ invariant: "sequence-gapless", detail: `entry ${i + 1} carries sequence ${entries[i]!.sequence}` });
+    }
+  }
+
+  // --- arithmetic --------------------------------------------------------
+  f.push(...invariants(entries));
+
+  for (const e of entries) {
+    if (e.type !== "sum-root" || !e.sumRoot) continue;
+    const attribute = e.attribute[0];
+    if (!attribute) continue;
+    const allocations = entries.filter(
+      (a) => a.type === "allocation" && a.attribute.includes(attribute) && a.sequence < e.sequence);
+    const total = allocations.reduce((a, x) => a + (x.quantity ?? 0), 0);
+    if (Math.abs(total - e.sumRoot.total) > 1e-6) {
+      f.push({ invariant: "sum-root-total", entry: id(e), detail: `publishes ${e.sumRoot.total} against ${total} actually allocated` });
+    }
+    if (e.sumRoot.leafCount !== allocations.length) {
+      f.push({ invariant: "sum-root-total", entry: id(e), detail: `publishes ${e.sumRoot.leafCount} leaves against ${allocations.length} allocations` });
+    }
+    const scope = `${attribute}/${e.sumRoot.version}`;
+    const recomputed: SumNode[] = [];
+    allocations.forEach((a, i) => {
+      const secret = input.secrets.get(a.sequence);
+      const digest = secret
+        ? leafDigest(leafNonce(secret, e.sumRoot!.version), { sequence: a.sequence, quantity: a.quantity ?? 0 }, scope)
+        : undefined;
+      const published = e.sumRoot!.leafDigests[i];
+      if (digest && published && toHex(digest) !== published) {
+        f.push({ invariant: "leaf-digests", entry: id(e), detail: `leaf ${i + 1} does not open to the quantity committed for ${id(a)}` });
+      }
+      recomputed.push({ quantity: a.quantity ?? 0, hash: digest ?? fromHex(published ?? "00".repeat(32)) });
+    });
+    if (recomputed.length && toHex(buildSumTree(recomputed).hash) !== e.sumRoot.root) {
+      f.push({ invariant: "sum-root-total", entry: id(e), detail: "the published root does not rebuild from the committed leaves" });
+    }
+    const mapped = e.sumRoot.mapping.map((m) => m.sequence).join(",");
+    if (mapped !== allocations.map((a) => a.sequence).join(",")) {
+      f.push({ invariant: "sum-root-total", entry: id(e), detail: "the mapping does not name the allocations in the tree" });
+    }
+  }
+
+  for (const e of entries) {
+    if (e.type !== "list-commitment" || !e.list) continue;
+    const inbound = entries.filter((x) => x.type === "inbound" && x.sequence < e.sequence);
+    if (e.list.leafCount !== inbound.length) {
+      f.push({ invariant: "list-commitment-total", entry: id(e), detail: `publishes ${e.list.leafCount} deliveries against ${inbound.length}` });
+    }
+  }
+
+  // --- duplicates and dangling ------------------------------------------
+  const upstream = new Map<string, string[]>();
+  for (const e of entries) {
+    if (e.type === "inbound" && e.derivedFrom) {
+      upstream.set(e.derivedFrom, [...(upstream.get(e.derivedFrom) ?? []), id(e)]);
+    }
+  }
+  for (const [from, who] of upstream) {
+    if (who.length > 1) {
+      f.push({ invariant: "duplicate-upstream", detail: `${from} drawn down by ${who.join(" and ")}: one delivery counted twice` });
+    }
+  }
+
+  const shipments = new Map<string, string[]>();
+  for (const e of entries) {
+    if (e.shipmentId) shipments.set(e.shipmentId, [...(shipments.get(e.shipmentId) ?? []), id(e)]);
+  }
+  for (const [s, who] of shipments) {
+    if (who.length > 1) {
+      f.push({ invariant: "duplicate-shipment", detail: `${s} appears on ${who.join(" and ")}, which the idempotency rule should prevent` });
+    }
+  }
+
+  if (entries.some((e) => e.type === "period-close")) {
+    const drawn = new Map<string, number>();
+    for (const e of entries) for (const p of e.parent ?? []) {
+      drawn.set(p.entry, (drawn.get(p.entry) ?? 0) + p.quantity);
+    }
+    for (const e of entries) {
+      if (e.type !== "inbound" && e.type !== "genesis") continue;
+      const left = (e.quantity ?? 0) - (drawn.get(id(e)) ?? 0);
+      if (left > 1e-6) {
+        f.push({ invariant: "unresolved-holdings", entry: id(e), detail: `${round(left)} still held at close, neither allocated, expired nor carried forward` });
+      }
+    }
+  }
+
+  // --- time --------------------------------------------------------------
+  // The running total at every point, which is the check that catches a breach
+  // corrected before the close and the one thing a period figure cannot show.
+  const attributes = new Set(entries.flatMap((e) => e.attribute));
+  for (const attribute of attributes) {
+    let held = 0;
+    for (const e of entries) {
+      if (!e.attribute.includes(attribute)) continue;
+      const q = e.quantity ?? 0;
+      if (e.type === "inbound" || e.type === "genesis") held += q;
+      else if (e.type === "allocation" || e.type === "loss" || e.type === "expiry" || e.type === "acquittal") {
+        held -= q;
+        if (held < -1e-6) {
+          f.push({ invariant: "running-total", entry: id(e), detail: `${attribute} went ${round(-held)} short at this entry, whatever the closing figure says` });
+          held = 0;
+        }
+      }
+    }
+  }
+
+  return {
+    register: input.register,
+    entryCount: entries.length,
+    findings: f,
+    checksRun: [...CHECKS],
+    ok: f.length === 0,
+  };
+}
+
+function consistency(leaves: readonly Digest[], m: number, n: number): Digest[] {
+  try {
+    return consistencyProof(leaves, m, n);
+  } catch {
+    return [];   // a malformed head chain is reported by the caller, not thrown here
+  }
+}
+
+function round(n: number): number {
+  return Math.round(n * 1e6) / 1e6;
+}

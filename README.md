@@ -29,8 +29,31 @@ pnpm build
 | `witness` | The one rule that makes witnessing worth anything, and a lazy witness to show what its absence costs |
 | `register` | One facility's book and the ten operations that write to it, including period close |
 | `receipt` | What travels with the goods, and the bundle a closed period produces |
+| `audit` | The periodic audit as fifteen runnable checks over a whole register |
 
-Still to come: the audit pass.
+That is the library. What follows is the facility node that runs it.
+
+## The audit pass
+
+`audit` takes raw material rather than a live register, on purpose: an auditor is handed a copy, and
+a copy can be malformed in ways a register would have refused to create. Fifteen checks over
+structure, arithmetic, duplicates and time, every entry recomputed rather than a sample tested.
+
+Two of them are worth singling out.
+
+**The trajectory check.** Walking the entries in order and tracking what was held at each one catches
+a breach that was corrected before the close — a facility that allocated 250 tonnes against 100 and
+then received 200 more has a lawful closing balance and was 150 short at entry three. No published
+period figure can show that, and no counterparty can see it.
+
+**Duplicate upstream references.** Two inbound entries drawing on one upstream allocation is one
+delivery counted twice. The supplier cannot detect it, because an inclusion proof shows presence and
+cannot establish a count, so the facility answers truthfully about the first and says nothing about
+the second. It is an auditor's check and only an auditor's.
+
+The last test in the suite asserts that a book which simply omits a transaction passes every check.
+That is the honest result rather than a gap in the implementation, and it is why the conservation
+audit exists.
 
 ## Receipts
 
