@@ -1,0 +1,17 @@
+{
+  "name": "volumetric-accounting",
+  "version": "0.0.1",
+  "description": "Append-only log behind facility-level material accounting: salted Merkle entries, inclusion and consistency proofs, and a sum-committing tree so a bound can be checked without disclosure.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "exports": { ".": "./dist/index.js" },
+  "types": "./dist/index.d.ts",
+  "files": ["dist", "LICENSE", "README.md"],
+  "scripts": {
+    "build": "tsc",
+    "test": "tsc && node --test \"dist/test/*.test.js\"",
+    "clean": "rm -rf dist"
+  },
+  "devDependencies": { "typescript": "^5.7.0", "@types/node": "^22.10.0" }
+}
