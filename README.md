@@ -28,8 +28,39 @@ pnpm build
 | `head` | The signed head, countersignatures, and verification that reports forged proofs rather than ignoring them |
 | `witness` | The one rule that makes witnessing worth anything, and a lazy witness to show what its absence costs |
 | `register` | One facility's book and the ten operations that write to it, including period close |
+| `receipt` | What travels with the goods, and the bundle a closed period produces |
 
-Still to come: receipts and the period bundle, then the audit pass.
+Still to come: the audit pass.
+
+## Receipts
+
+`verifyReceipt` takes a receipt and a way to resolve keys, and nothing else. No network, no
+cooperation from the issuer, and the issuer never learns it happened. It reports each check
+separately rather than returning a boolean, because "this did not verify" is not an answer anybody
+can act on: the leaf rebuilds or it does not, it folds to the head or it does not, the head's
+signatures are valid or forged, and each sum path folds to its published root.
+
+A receipt issued at the moment of sale carries no sum path, because the totals publish once per
+balancing period. That is not a gap in the receipt; it is the design, and the bundle is where those
+paths arrive.
+
+A proof is only valid against the head it was made for, since siblings to the right cover regions
+still filling. `proofFor` takes the tree size for that reason, and refuses to produce a proof for an
+entry a head does not cover. The first version built proofs against the current tree whatever head
+was passed in, which produces something that looks like a receipt and verifies against nothing.
+
+## Measured, not asserted
+
+Two figures in the design notes did not survive being measured, and the notes were corrected to match
+the code rather than the other way round.
+
+| | Claimed | Measured |
+|---|---|---|
+| The head a witness sees | about 100 bytes | 184 |
+| A receipt | about a kilobyte | 2,185 for a minimal entry with one attribute and one sum path |
+
+Both are pinned in tests, so if the shape changes the figure quoted in the notes has to change with
+it. A period bundle of eight receipts restapled against a final head is about 18 KB.
 
 ## The operations
 

@@ -101,9 +101,20 @@ export class Register {
     return statement(this.id, this.root(), this.#entries.length, this.#now());
   }
 
-  /** The siblings a holder needs for its own entry. */
-  proofFor(sequence: number): Digest[] {
-    return inclusionProof(this.leaves(), sequence - 1);
+  /**
+   * The siblings a holder needs for its own entry, against a given tree size.
+   *
+   * The size matters: a proof is only valid against the head it was made for,
+   * because siblings to the right cover regions that are still filling. Pairing
+   * a proof built against the current tree with an older head produces
+   * something that looks like a receipt and verifies against nothing.
+   */
+  proofFor(sequence: number, treeSize = this.#entries.length): Digest[] {
+    if (sequence > treeSize) {
+      throw new RefusedError("inclusion",
+        `${this.idOf(sequence)} is not covered by a head of size ${treeSize}`);
+    }
+    return inclusionProof(this.leaves().slice(0, treeSize), sequence - 1);
   }
 
   // ------------------------------------------------------------- the holdings
