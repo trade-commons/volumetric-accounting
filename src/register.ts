@@ -498,7 +498,7 @@ export class Register {
    */
   closePeriod(): {
     readonly sumRoots: Entry[];
-    readonly listCommitment: Entry;
+    readonly listCommitments: Entry[];
     readonly close: Entry;
   } {
     if (this.periodOpenedAt() === 0) {
@@ -529,11 +529,22 @@ export class Register {
       }));
     }
 
-    const listCommitment = this.#append({
-      type: "list-commitment",
-      attribute: [],
-      list: this.#inboundCommitment(),
-    });
+    // One per attribute, because the total that bounds a claim is the total
+    // that arrived carrying that attribute, and a facility holding several
+    // publishes several. The unattributed total is published too, as the
+    // denominator a coverage figure is quoted against.
+    const listCommitments: Entry[] = [];
+    for (const attribute of [...this.rules.keys(), null]) {
+      const content = this.#inboundCommitment(attribute);
+      if (content.leafCount === 0) continue;
+      listCommitments.push(this.#append({
+        type: "list-commitment",
+        attribute: attribute ? [attribute] : [],
+        ...(content.unit ? { unit: content.unit } : {}),
+        list: content,
+      }));
+    }
+
 
     const close = this.#append({
       type: "period-close",
@@ -543,7 +554,7 @@ export class Register {
         quantity: round(this.available([attribute])),
       })),
     });
-    return { sumRoots, listCommitment, close };
+    return { sumRoots, listCommitments, close };
   }
 
   /**
@@ -552,8 +563,13 @@ export class Register {
    * weaker claim than one that does not, and the weaker claim is the credible
    * one.
    */
-  #inboundCommitment(): ListContent {
-    const inbound = this.#entries.filter((e) => e.type === "inbound");
+  #inboundCommitment(attribute: string | null = null): ListContent {
+    const from = this.periodOpenedAt();
+    const inbound = this.#entries.filter(
+      (e) => e.type === "inbound" && e.sequence > from
+             && (attribute === null
+                 ? e.attribute.length === 0
+                 : e.attribute.includes(attribute)));
     const profile = { signedEvent: 0, committedDocument: 0, uncommittedDocument: 0, typedIn: 0 };
     for (const e of inbound) {
       if (e.evidence?.some((v) => v.role === "event" && v.issuer)) profile.signedEvent += 1;
@@ -561,9 +577,14 @@ export class Register {
       else if (e.evidence?.length) profile.uncommittedDocument += 1;
       else profile.typedIn += 1;
     }
+    const units = new Set(inbound.map((e) => e.unit).filter(Boolean));
+    const bases = new Set(inbound.map((e) => e.massBasis).filter(Boolean));
     return {
       leafCount: inbound.length,
       sourceCount: new Set(inbound.map((e) => e.derivedFrom ?? `unevidenced:${e.sequence}`)).size,
+      quantity: round(inbound.reduce((t, e) => t + (e.quantity ?? 0), 0)),
+      ...(units.size === 1 ? { unit: [...units][0] as string } : {}),
+      ...(bases.size === 1 ? { massBasis: [...bases][0] as string } : {}),
       evidenceProfile: profile,
       mapping: inbound.map((e, i) => ({ leaf: i + 1, sequence: e.sequence })),
     };

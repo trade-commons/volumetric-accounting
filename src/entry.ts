@@ -94,6 +94,18 @@ export interface SumRootContent {
 export interface ListContent {
   readonly leafCount: number;
   readonly sourceCount: number;
+  /**
+   * Total inbound in scope, on the same basis as what is issued against it.
+   *
+   * Without it a coverage figure quotes a denominator the facility chose at
+   * the moment of publication and can choose differently next time. Committed
+   * per period and witnessed, the denominator is fixed before any claim is
+   * made against it, and the cap check becomes arithmetic over two published
+   * numbers.
+   */
+  readonly quantity?: number;
+  readonly unit?: string;
+  readonly massBasis?: string;
   readonly evidenceProfile: {
     readonly signedEvent: number;
     readonly committedDocument: number;

@@ -134,7 +134,7 @@ test("a certified sale draws proportionally across the certified holdings", () =
 
 test("closing the period publishes one total, a mapping and a digest row", () => {
   const reg = quarter();
-  const { sumRoots, listCommitment, close } = reg.closePeriod();
+  const { sumRoots, listCommitments, close } = reg.closePeriod();
   assert.equal(sumRoots.length, 1);
   const sr = sumRoots[0]!.sumRoot!;
   assert.equal(sr.total, 870);
@@ -143,10 +143,27 @@ test("closing the period publishes one total, a mapping and a digest row", () =>
   assert.equal(sr.leafDigests.length, 8);
   assert.deepEqual(sr.mapping.map((m) => m.sequence), [7, 8, 9, 10, 11, 12, 13, 14]);
 
-  assert.equal(listCommitment.list!.leafCount, 3, "three deliveries");
-  assert.equal(listCommitment.list!.evidenceProfile.committedDocument, 2);
-  assert.equal(listCommitment.list!.evidenceProfile.typedIn, 1,
-    "the delivery that arrived with no receipt shows as typed in");
+  // One commitment per attribute, because the total that bounds a claim is the
+  // total that arrived carrying it. The unattributed total is published too,
+  // as the denominator a coverage figure is quoted against.
+  assert.equal(listCommitments.length, 2);
+  const certified = listCommitments.find((e) => e.attribute.includes(CERT))!;
+  assert.equal(certified.list!.leafCount, 2, "two certified deliveries");
+  assert.equal(certified.list!.quantity, 900, "and 900 t is what bounds the 870 claimed");
+  assert.equal(certified.list!.unit, "TNE");
+  assert.equal(certified.list!.massBasis, "contained-dry");
+  assert.equal(certified.list!.evidenceProfile.committedDocument, 2);
+
+  const plain = listCommitments.find((e) => e.attribute.length === 0)!;
+  assert.equal(plain.list!.leafCount, 1);
+  assert.equal(plain.list!.quantity, 450);
+  assert.equal(plain.list!.evidenceProfile.typedIn, 1,
+    "the delivery that arrived with no proof shows as typed in");
+
+  // The cap check, which is the whole point of publishing both: what was
+  // claimed against what arrived, as arithmetic over two public numbers.
+  assert.ok(sr.total <= certified.list!.quantity! - 18,
+    `${sr.total} claimed against ${certified.list!.quantity} arrived less 18 lost`);
 
   assert.equal(close.closing!.find((c) => c.attribute === CERT)!.quantity, 12);
   assert.throws(() => reg.closePeriod(), RefusedError);
