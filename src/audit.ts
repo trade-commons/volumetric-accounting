@@ -227,10 +227,18 @@ export function audit(input: AuditInput, resolve: ResolveKey): AuditReport {
     }
   }
 
-  if (entries.some((e) => e.type === "period-close")) {
+  // As at the last close, and only as at a close. A holding received after it
+  // is stock in an open period, which is a going concern rather than a
+  // finding, so the window ends where the period did.
+  const lastClose = [...entries].reverse().find((e) => e.type === "period-close");
+  if (lastClose) {
+    const closedAt = lastClose.sequence;
     const drawn = new Map<string, number>();
-    for (const e of entries) for (const p of e.parent ?? []) {
-      drawn.set(p.entry, (drawn.get(p.entry) ?? 0) + p.quantity);
+    for (const e of entries) {
+      if (e.sequence > closedAt) continue;
+      for (const p of e.parent ?? []) {
+        drawn.set(p.entry, (drawn.get(p.entry) ?? 0) + p.quantity);
+      }
     }
     // Only entitlement is at stake here. Material left in a warehouse at
     // quarter end is a going concern rather than a finding, and a burden is
@@ -241,6 +249,7 @@ export function audit(input: AuditInput, resolve: ResolveKey): AuditReport {
       .filter((r) => r.direction === "benefit").map((r) => r.attribute));
     for (const e of entries) {
       if (e.type !== "inbound" && e.type !== "genesis") continue;
+      if (e.sequence > closedAt) continue;
       if (!e.attribute.some((a) => benefits.has(a))) continue;
       const left = (e.quantity ?? 0) - (drawn.get(id(e)) ?? 0);
       if (left > 1e-6) {

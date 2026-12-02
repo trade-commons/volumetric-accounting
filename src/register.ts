@@ -92,8 +92,33 @@ export class Register {
   secretOf(sequence: number): Uint8Array | undefined { return this.#secrets.get(sequence); }
 
   get rules(): Map<string, AttributeRule> {
-    const open = this.#entries.find((e) => e.type === "period-open");
+    const open = [...this.#entries].reverse().find((e) => e.type === "period-open");
     return new Map((open?.rules ?? []).map((r) => [r.attribute, r]));
+  }
+
+  /**
+   * Where the period now open begins, or 0 when none is.
+   *
+   * A register is long-lived and a period is delimited by entries inside it,
+   * because consistency proofs, the opening balance and any stock at all cross
+   * the boundary. Everything period-scoped is therefore a window over one log
+   * rather than a log of its own.
+   */
+  periodOpenedAt(): number {
+    const open = [...this.#entries].reverse().find((e) => e.type === "period-open");
+    if (!open) return 0;
+    const closed = this.#entries.some(
+      (e) => e.type === "period-close" && e.sequence > open.sequence);
+    return closed ? 0 : open.sequence;
+  }
+
+  /** The window the last closed period covered, or undefined if none has closed. */
+  lastClosedPeriod(): { readonly from: number; readonly to: number } | undefined {
+    const close = [...this.#entries].reverse().find((e) => e.type === "period-close");
+    if (!close) return undefined;
+    const open = [...this.#entries].reverse().find(
+      (e) => e.type === "period-open" && e.sequence < close.sequence);
+    return { from: open?.sequence ?? 1, to: close.sequence };
   }
 
   // ---------------------------------------------------------------- the tree
@@ -261,9 +286,14 @@ export class Register {
   }
 
   // ------------------------------------------------------------ the operations
-  /** 1. Open a period, declaring the rules nothing else can infer. */
+  /**
+   * 1. Open a period, declaring the rules nothing else can infer.
+   *
+   * A register outlives its periods. Opening a second one is ordinary, and
+   * what is refused is opening one while another is still open.
+   */
   openPeriod(d: Declaration): Entry {
-    if (this.#entries.some((e) => e.type === "period-open")) {
+    if (this.periodOpenedAt() > 0) {
       throw new RefusedError("append-only", "this register already has an open period");
     }
     return this.#append({
@@ -277,6 +307,7 @@ export class Register {
 
   /** 2. Issue: origination, where the attribute is created here. */
   issue(a: Common & { readonly sourceAssessment?: string }): Entry {
+    this.#requireOpenPeriod("issue");
     return this.#append({
       type: "genesis", attribute: a.attribute ?? [], quantity: a.quantity,
       ...rest(a), ...(a.sourceAssessment ? { sourceAssessment: a.sourceAssessment } : {}),
@@ -285,6 +316,7 @@ export class Register {
 
   /** 3. Receive: an inbound holding, which draws down nothing. */
   receive(a: Common & { readonly derivedFrom?: string; readonly shipmentId?: string }): Entry {
+    this.#requireOpenPeriod("receive");
     return this.#append({
       type: "inbound", attribute: a.attribute ?? [], quantity: a.quantity, ...rest(a),
       ...(a.derivedFrom ? { derivedFrom: a.derivedFrom } : {}),
@@ -307,6 +339,7 @@ export class Register {
     readonly passport?: DocumentRef;
     readonly event?: DocumentRef;
   }): Entry {
+    this.#requireOpenPeriod("allocate");
     const attribute = a.attribute ?? [];
     const parent = a.from ?? this.#draw(attribute, a.quantity, "allocate");
     const e = this.#append({
@@ -404,6 +437,7 @@ export class Register {
 
   /** 5. Divide: split one holding into two, which keeps holdings a set. */
   divide(holding: string, quantity: number): Entry {
+    this.#requireOpenPeriod("divide");
     const parent = this.#entries[Number(holding.split("#")[1]) - 1];
     if (!parent) throw new RefusedError("allocation-bound", `${holding} is not in this register`);
     return this.#append({
@@ -416,6 +450,7 @@ export class Register {
 
   /** 6. Acquit: quantification stops here and the chain ends. */
   acquit(a: Common & { readonly counterparty?: string }): Entry {
+    this.#requireOpenPeriod("acquit");
     const attribute = a.attribute ?? [];
     return this.#append({
       type: "acquittal", attribute, quantity: a.quantity,
@@ -426,6 +461,7 @@ export class Register {
 
   /** 7. Write off: material lost, terminal and never allocatable. */
   writeOff(a: Common & { readonly reason: LossReason }): Entry {
+    this.#requireOpenPeriod("write off");
     const attribute = a.attribute ?? [];
     return this.#append({
       type: "loss", attribute, quantity: a.quantity, reason: a.reason,
@@ -435,6 +471,7 @@ export class Register {
 
   /** 8. Expire: unallocated balance at period close. */
   expire(a: Common): Entry {
+    this.#requireOpenPeriod("expire");
     const attribute = a.attribute ?? [];
     return this.#append({
       type: "expiry", attribute, quantity: a.quantity,
@@ -444,6 +481,7 @@ export class Register {
 
   /** 9. Correct: a superseding assessment, since a written entry is never rewritten. */
   correct(a: Common & { readonly sourceAssessment: string }): Entry {
+    this.#requireOpenPeriod("correct");
     return this.#append({
       type: "correction", attribute: a.attribute ?? [], quantity: a.quantity,
       sourceAssessment: a.sourceAssessment, ...rest(a),
@@ -463,8 +501,11 @@ export class Register {
     readonly listCommitment: Entry;
     readonly close: Entry;
   } {
-    if (this.#entries.some((e) => e.type === "period-close")) {
-      throw new RefusedError("append-only", "this period is already closed");
+    if (this.periodOpenedAt() === 0) {
+      throw new RefusedError("append-only",
+        this.#entries.some((e) => e.type === "period-open")
+          ? "this period is already closed"
+          : "this register has no open period to close");
     }
     const version = this.#nextSumRootVersion();
 
@@ -544,6 +585,34 @@ export class Register {
 
   #nextSumRootVersion(): number { return this.#currentSumRootVersion() + 1; }
 
+  /**
+   * The sequence a given sum-root version's period opens after.
+   *
+   * Versions run in order, so the version is the count of periods closed
+   * before this one plus one, and the window starts at the matching
+   * `period-open`. Rebuilt from the entries rather than remembered, for the
+   * same reason the version is.
+   */
+  #periodWindowFor(version: number): { from: number; to: number } {
+    const opens = this.#entries.filter((e) => e.type === "period-open");
+    const closes = this.#entries.filter((e) => e.type === "period-close");
+    return {
+      from: opens[version - 1]?.sequence ?? 0,
+      // Bounded at both ends once the period has closed. Without the upper
+      // bound an entry appended afterwards would land inside a window whose
+      // total is already public, and recomputing the tree would disagree with
+      // the root everybody holds.
+      to: closes[version - 1]?.sequence ?? Number.MAX_SAFE_INTEGER,
+    };
+  }
+
+  /** Every operation but opening a period needs one to be open. */
+  #requireOpenPeriod(operation: string): void {
+    if (this.periodOpenedAt() > 0) return;
+    throw new RefusedError("append-only",
+      `${operation}: this register has no open period, so there are no rules to read it under`);
+  }
+
   sumTree(attribute: string, atVersion?: number): {
     readonly leaves: SumNode[];
     readonly root: SumNode;
@@ -554,8 +623,13 @@ export class Register {
     const rule = this.rules.get(attribute);
     if (!rule) return undefined;
     const version = atVersion ?? Math.max(this.#currentSumRootVersion(), 1);
+    // One period's allocations, not the register's whole life. A register that
+    // ran for three years would otherwise publish a total covering all of it
+    // against a bound that covers one period.
+    const { from, to } = this.#periodWindowFor(version);
     const allocations = this.#entries.filter(
-      (e) => e.type === "allocation" && e.attribute.includes(attribute));
+      (e) => e.type === "allocation" && e.attribute.includes(attribute)
+             && e.sequence > from && e.sequence < to);
     if (allocations.length === 0) return undefined;
     const scope = `${attribute}/${version}`;
     const digests = allocations.map((e) => {

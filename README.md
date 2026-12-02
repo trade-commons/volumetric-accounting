@@ -94,6 +94,13 @@ it. A period bundle of eight receipts restapled against a final head is about 18
 ## The operations
 
 Open a period, issue, receive, allocate, divide, acquit, write off, expire, correct, close a period.
+
+A register outlives its periods. `openPeriod` and `closePeriod` write entries into the same
+long-lived log, because consistency proofs, the opening balance and any stock at all cross the
+boundary, and a register scoped to one period breaks all three. Everything period-scoped is a window
+over that log: a sum tree covers the allocations between one `period-open` and its `period-close`,
+and nothing can be written at all while no period is open, since there would be no declared rules to
+read it under.
 Each appends exactly one entry and refuses what one book can refuse on its own.
 
 The refusals are the interesting part. `allocate` draws against holdings and refuses when there are

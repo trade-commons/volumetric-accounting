@@ -296,3 +296,62 @@ test("a buyer records the volume it received, not just the claimed share", () =>
   assert.equal(remainder!.derivedFrom, "did:web:smelter.example.th#10",
     "each line points at the one it came from, so neither reads as the same delivery twice");
 });
+
+test("a register outlives its periods, and stock crosses the boundary", () => {
+  // The design says one long-lived register with periods delimited by entries
+  // inside it, because consistency proofs, the opening balance and any stock
+  // at all cross the boundary. The code used to refuse a second period, which
+  // made a register a period and broke all three.
+  const reg = makeRegister();
+  reg.openPeriod({
+    rules: RULES,
+    balancingPeriod: { from: "2026-01-01T00:00:00Z", to: "2026-03-31T23:59:59Z" },
+  });
+  reg.receive({ attribute: [CERT], quantity: 300, unit: "TNE", massBasis: "contained-dry",
+                derivedFrom: "did:webvh:registry.example.cl:mine-a#4" });
+  reg.allocate({ attribute: [CERT], quantity: 120, unit: "TNE", massBasis: "contained-dry",
+                 counterparty: "did:web:buyer.example.jp", passport: passportFor("q1") });
+  const q1 = reg.closePeriod();
+  assert.equal(q1.sumRoots[0]!.sumRoot!.total, 120);
+  assert.equal(q1.sumRoots[0]!.sumRoot!.leafCount, 1);
+
+  assert.throws(() => reg.allocate({
+    attribute: [CERT], quantity: 1, unit: "TNE", counterparty: "did:web:x.example",
+    passport: passportFor("q1"),
+  }), /no open period/, "nothing can be written while no period is open to read it under");
+
+  reg.openPeriod({
+    rules: RULES,
+    balancingPeriod: { from: "2026-04-01T00:00:00Z", to: "2026-06-30T23:59:59Z" },
+  });
+  assert.equal(reg.available([CERT]), 180, "the 180 tonnes still held carried over, undisturbed");
+  reg.allocate({ attribute: [CERT], quantity: 50, unit: "TNE", massBasis: "contained-dry",
+                 counterparty: "did:web:buyer2.example.jp", passport: passportFor("q2") });
+  const q2 = reg.closePeriod();
+
+  // The second period's total is the second period's, not the register's life.
+  assert.equal(q2.sumRoots[0]!.sumRoot!.total, 50);
+  assert.equal(q2.sumRoots[0]!.sumRoot!.leafCount, 1);
+  assert.equal(q2.sumRoots[0]!.sumRoot!.version, 2);
+  assert.notEqual(q1.sumRoots[0]!.sumRoot!.root, q2.sumRoots[0]!.sumRoot!.root);
+
+  // And one tree over the whole register, so a holder from the first period can
+  // still connect its head to the present.
+  assert.ok(reg.entries.length > q1.close.sequence);
+  assert.deepEqual(reg.findings(), []);
+});
+
+test("a period cannot be opened twice over, or closed when none is open", () => {
+  const reg = makeRegister();
+  assert.throws(() => reg.closePeriod(), /no open period/);
+  reg.openPeriod({
+    rules: RULES,
+    balancingPeriod: { from: "2026-01-01T00:00:00Z", to: "2026-03-31T23:59:59Z" },
+  });
+  assert.throws(() => reg.openPeriod({
+    rules: RULES,
+    balancingPeriod: { from: "2026-04-01T00:00:00Z", to: "2026-06-30T23:59:59Z" },
+  }), /already has an open period/);
+  reg.closePeriod();
+  assert.throws(() => reg.closePeriod(), /already closed/);
+});

@@ -58,7 +58,10 @@ export function attributeBalance(entries: readonly Entry[], attribute: string): 
 }
 
 export function rulesOf(entries: readonly Entry[]): Map<string, AttributeRule> {
-  const open = entries.find((e) => e.type === "period-open");
+  // The period now open, or the last one closed. A register outlives its
+  // periods and each one declares its own rules, so the first declaration is
+  // the wrong one to read after the first close.
+  const open = [...entries].reverse().find((e) => e.type === "period-open");
   return new Map((open?.rules ?? []).map((r) => [r.attribute, r]));
 }
 
