@@ -200,3 +200,35 @@ test("a book that was never written leaves everything green", () => {
   const report = audit(auditInputFrom(reg, heads), resolve);
   assert.ok(report.ok, "nothing here can see a transaction that was never recorded");
 });
+
+test("an allocation that names an event but no shipment identifier is caught", () => {
+  const { reg, heads } = quarter();
+  const input = auditInputFrom(reg, heads);
+  // An event is named, not bound by digest, because an event is handed over
+  // rather than published and both parties keep a copy. What makes the naming
+  // checkable is the shipment identifier: the holder matches its own copy of
+  // the event on it. Drop the identifier and the reference asserts something
+  // nobody can line up against anything.
+  const entries = input.entries.map((e) => {
+    if (e.type !== "allocation" || e.attribute.length === 0) return e;
+    const { shipmentId: _dropped, ...rest } = e;
+    return { ...rest, event: { id: "https://smelter.example.th/dte/ship-1" } } as Entry;
+  });
+  const report = audit({ ...input, entries }, resolve);
+  assert.ok(report.findings.some((x) => x.invariant === "claim-provenance"
+    && /no shipment identifier/.test(x.detail)),
+    JSON.stringify(report.findings, null, 1));
+});
+
+test("naming an event alongside its shipment identifier is enough", () => {
+  const { reg, heads } = quarter();
+  const input = auditInputFrom(reg, heads);
+  const entries = input.entries.map((e) =>
+    e.type === "allocation" && e.attribute.length > 0
+      ? { ...e, event: { id: "https://smelter.example.th/dte/ship-1" },
+          shipmentId: "urn:uuid:5f2b1c77-3a4e-4d1b-9c8f-6e0a2b4d7f13" } as Entry
+      : e);
+  const report = audit({ ...input, entries }, resolve);
+  assert.deepEqual(report.findings.filter((x) => x.invariant === "claim-provenance"), [],
+    "no digest is wanted here, and its absence is not a finding");
+});

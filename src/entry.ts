@@ -73,6 +73,17 @@ export interface DocumentRef {
   readonly digestMultibase: string;
 }
 
+/**
+ * A document this entry accompanies, named only.
+ *
+ * For a document that travels rather than being published, where both parties
+ * keep a copy and neither can alter the other's. See `Entry.event` for why that
+ * distinction decides whether a digest belongs here.
+ */
+export interface EventRef {
+  readonly id: string;
+}
+
 export interface ParentRef {
   readonly entry: string;
   readonly quantity: number;
@@ -133,8 +144,27 @@ export interface Entry {
   readonly reason?: LossReason;
   /** The passport this entry takes its qualities from, bound by digest. */
   readonly passport?: DocumentRef;
-  /** The movement this entry accompanies, bound the same way. Absent without one. */
-  readonly event?: DocumentRef;
+  /**
+   * The movement this entry accompanies, named but not bound by digest.
+   *
+   * The passport is published at a resolvable address, so the issuer can
+   * replace it in place with a kinder fraction and every figure derived from it
+   * changes underneath. That is what its digest defends against. An event is
+   * never published: it is handed over, both parties keep a copy, and the
+   * issuer cannot alter the holder's. The attack the digest exists to stop does
+   * not arise.
+   *
+   * Binding it by digest was also circular. The event carries the volumetric
+   * proof, the proof carries this entry, and the entry bound the event, so the
+   * digest could only ever be of the event before its proof was attached --
+   * a document no party ever holds, and unverifiable by anyone. What ties the
+   * two together instead is the high-entropy shipment identifier on both
+   * sides, the counterparty this entry names, and the arithmetic: the credited
+   * quantity is the passport's fraction times the event's volume, so handing
+   * over a different event fails that check. The holder binds the document it
+   * actually received, complete with its proof, in `evidence`.
+   */
+  readonly event?: EventRef;
   readonly evidence?: readonly EvidenceRef[];
   readonly nonce?: string;
   /** Declarations, on `period-open` only. */
@@ -195,7 +225,7 @@ export function attributedQuantity(fraction: number, volume: number): number {
  */
 export function checkDerivation(
   e: Entry,
-  documents: { readonly passportDigest?: string; readonly eventDigest?: string;
+  documents: { readonly passportDigest?: string; readonly eventId?: string;
                readonly fraction?: number; readonly volume?: number },
 ): string[] {
   const out: string[] = [];
@@ -205,8 +235,8 @@ export function checkDerivation(
     out.push(`${where}: binds passport ${e.passport.digestMultibase.slice(0, 12)}, ` +
              `offered ${documents.passportDigest.slice(0, 12)}: not the document it relied on`);
   }
-  if (documents.eventDigest && e.event && e.event.digestMultibase !== documents.eventDigest) {
-    out.push(`${where}: binds a different event from the one offered`);
+  if (documents.eventId && e.event && e.event.id !== documents.eventId) {
+    out.push(`${where}: names event ${e.event.id}, offered ${documents.eventId}`);
   }
   if (documents.fraction !== undefined && documents.volume !== undefined) {
     const expected = attributedQuantity(documents.fraction, documents.volume);
@@ -240,8 +270,8 @@ export function validateEntry(e: Entry): void {
   if (e.passport && !e.passport.digestMultibase) {
     throw new EntryError(`${where}: a passport reference without a digest can be substituted`);
   }
-  if (e.event && !e.event.digestMultibase) {
-    throw new EntryError(`${where}: an event reference without a digest can be substituted`);
+  if (e.event && !e.event.id) {
+    throw new EntryError(`${where}: an event reference has to name the event`);
   }
   if (e.type === "allocation" && !e.counterparty) {
     throw new EntryError(`${where}: an allocation assigns entitlement, so it names a counterparty`);

@@ -179,7 +179,10 @@ export function audit(input: AuditInput, resolve: ResolveKey): AuditReport {
 
   // --- the documents a claim rests on ------------------------------------
   // A claim without a bound passport is a quality this register asserted about
-  // itself, and a reference without a digest is one that can be swapped later.
+  // itself, and a passport reference without a digest is one that can be
+  // swapped later, because a passport is published at an address its issuer
+  // controls. An event is not bound by digest -- see `Entry.event` -- so what
+  // is checked here is the identifier a holder matches the two documents on.
   for (const e of entries) {
     if (e.type !== "allocation" || e.attribute.length === 0) continue;
     if (!e.passport) {
@@ -189,9 +192,10 @@ export function audit(input: AuditInput, resolve: ResolveKey): AuditReport {
       f.push({ invariant: "claim-provenance", entry: id(e),
                detail: "names a passport without binding it, so it can be substituted" });
     }
-    if (e.event && !e.event.digestMultibase) {
+    if (e.event && !e.shipmentId) {
       f.push({ invariant: "claim-provenance", entry: id(e),
-               detail: "names an event without binding it" });
+               detail: "names an event but no shipment identifier, so a holder has nothing " +
+                       "to match its copy of the event against" });
     }
   }
 

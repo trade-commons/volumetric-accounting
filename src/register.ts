@@ -16,7 +16,7 @@ import { buildSumTree, leafDigest, leafNonce, sumInclusionProof,
 import { check, materialBalance, attributeBalance, type Finding } from "./balance.js";
 import { attributedQuantity, hashableEntry, validateEntry, TERMINAL,
          type AttributeRule, type Entry, type EntryType, type EvidenceRef,
-         type DocumentRef, type ListContent, type LossReason,
+         type DocumentRef, type EventRef, type ListContent, type LossReason,
          type ParentRef } from "./entry.js";
 import type { Signer } from "./crypto.js";
 
@@ -337,7 +337,7 @@ export class Register {
     readonly shipmentId?: string;
     readonly from?: readonly ParentRef[];
     readonly passport?: DocumentRef;
-    readonly event?: DocumentRef;
+    readonly event?: EventRef;
   }): Entry {
     this.#requireOpenPeriod("allocate");
     const attribute = a.attribute ?? [];
@@ -378,7 +378,7 @@ export class Register {
     readonly counterparty: string;
     readonly shipmentId?: string;
     readonly passport: DocumentRef;
-    readonly event?: DocumentRef;
+    readonly event?: EventRef;
     readonly evidence?: readonly EvidenceRef[];
   }): DerivedAllocation {
     const quantity = attributedQuantity(a.fraction, a.volume);
