@@ -102,6 +102,24 @@ export interface SumRootContent {
 }
 
 /** The public content of a list-commitment entry: counts, never identities. */
+/**
+ * The public content of a list-commitment entry. Published once per period.
+ *
+ * Deliberately no root. An earlier design made this a second derived tree over
+ * the inbound entries, matching the sum tree, so a supplier could fold an
+ * inclusion proof to a published root and confirm its delivery was counted.
+ * That was dropped: an inclusion proof shows presence and cannot establish a
+ * count, so a facility writing two inbound entries against one delivery would
+ * answer truthfully about the first and say nothing about the second, leaving
+ * double counting an auditor's check either way. Both benefits that survive,
+ * a committed denominator for coverage and a fixed input set for the auditor,
+ * come from the total sitting in a witnessed entry.
+ *
+ * So the integrity of this content comes from the entry being a leaf of the
+ * log, like every other entry. `mapping` and `leafCount` name the inbound
+ * entries the figures were struck over; they do not describe a tree. Adding a
+ * root here would be reviving a structure that was considered and rejected.
+ */
 export interface ListContent {
   readonly leafCount: number;
   readonly sourceCount: number;
