@@ -188,9 +188,36 @@ export function audit(input: AuditInput, resolve: ResolveKey): AuditReport {
 
   for (const e of entries) {
     if (e.type !== "list-commitment" || !e.list) continue;
-    const inbound = entries.filter((x) => x.type === "inbound" && x.sequence < e.sequence);
-    if (e.list.leafCount !== inbound.length) {
-      f.push({ invariant: "list-commitment-total", entry: id(e), detail: `publishes ${e.list.leafCount} deliveries against ${inbound.length}` });
+    // In scope for this commitment, not in the book. One commitment covers one
+    // attribute, or the unattributed material, so comparing its leaf count
+    // against every inbound entry failed any register holding more than one
+    // attribute. It did, at three facilities, for as long as the reference
+    // scenario has had two.
+    const attribute = e.attribute[0] ?? null;
+    const inScope = entries.filter((x) =>
+      x.type === "inbound" && x.sequence < e.sequence
+      && (attribute ? x.attribute.includes(attribute) : x.attribute.length === 0));
+    if (e.list.leafCount !== inScope.length) {
+      f.push({ invariant: "list-commitment-total", entry: id(e),
+               detail: `publishes ${e.list.leafCount} deliveries against ${inScope.length} ` +
+                       `in scope for ${attribute ?? "unattributed material"}` });
+    }
+    const mapped = e.list.mapping.map((m) => m.sequence).join(",");
+    if (mapped !== inScope.map((x) => x.sequence).join(",")) {
+      f.push({ invariant: "list-commitment-total", entry: id(e),
+               detail: "the mapping does not name the deliveries in scope" });
+    }
+    // And the total has to be the total of what it maps. This is the figure a
+    // claim is bounded by, so a commitment publishing a number that does not
+    // sum its own leaves is the one arithmetic error that matters most, and
+    // nothing checked it.
+    if (e.list.quantity !== undefined) {
+      const summed = inScope.reduce((t, x) => t + (x.quantity ?? 0), 0);
+      if (Math.abs(summed - e.list.quantity) > 1e-6) {
+        f.push({ invariant: "list-commitment-total", entry: id(e),
+                 detail: `publishes ${e.list.quantity} against ${round(summed)} in the entries ` +
+                         `it maps` });
+      }
     }
   }
 
