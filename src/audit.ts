@@ -12,6 +12,7 @@
  * refused to create — which is exactly what the audit has to catch.
  */
 import { equal, fromHex, leafHash, toHex, type Digest } from "./hash.js";
+import { digestOf } from "./canonical.js";
 import { consistencyProof, treeHash, verifyConsistency } from "./log.js";
 import { verifyHead, type Head } from "./head.js";
 import { buildSumTree, leafDigest, leafNonce, type SumNode } from "./sumtree.js";
@@ -28,6 +29,15 @@ export interface AuditInput {
   readonly secrets: ReadonlyMap<number, Uint8Array>;
   /** Every head the register ever published, in order. */
   readonly heads: readonly Head[];
+  /**
+   * The documents the register retained and handed over with the copy.
+   *
+   * An entry cites the event it arrived with by digest. The event is never
+   * published, so the citation can only be checked against a retained copy, and
+   * an auditor shown none cannot check it. Absent here means the question was
+   * not put, not that it passed.
+   */
+  readonly retained?: readonly unknown[];
 }
 
 export interface AuditReport {
@@ -39,7 +49,9 @@ export interface AuditReport {
 }
 
 /** What an auditor is handed when a facility opens its books. */
-export function auditInputFrom(reg: Register, heads: readonly Head[]): AuditInput {
+export function auditInputFrom(
+  reg: Register, heads: readonly Head[], retained?: readonly unknown[],
+): AuditInput {
   const nonces = new Map<number, Uint8Array>();
   const secrets = new Map<number, Uint8Array>();
   for (const e of reg.entries) {
@@ -48,7 +60,8 @@ export function auditInputFrom(reg: Register, heads: readonly Head[]): AuditInpu
     const s = reg.secretOf(e.sequence);
     if (s) secrets.set(e.sequence, s);
   }
-  return { register: reg.id, entries: reg.entries, nonces, secrets, heads };
+  return { register: reg.id, entries: reg.entries, nonces, secrets, heads,
+           ...(retained !== undefined ? { retained } : {}) };
 }
 
 const CHECKS = [
@@ -56,6 +69,7 @@ const CHECKS = [
   "no-equivocation", "witness-signatures", "sequence-gapless", "invariants",
   "sum-root-total", "leaf-digests", "list-commitment-total", "duplicate-upstream",
   "duplicate-shipment", "unresolved-holdings", "running-total", "claim-provenance",
+  "evidence-retained",
 ] as const;
 
 export function audit(input: AuditInput, resolve: ResolveKey): AuditReport {
@@ -196,6 +210,38 @@ export function audit(input: AuditInput, resolve: ResolveKey): AuditReport {
       f.push({ invariant: "claim-provenance", entry: id(e),
                detail: "names an event but no shipment identifier, so a holder has nothing " +
                        "to match its copy of the event against" });
+    }
+  }
+
+  // --- the documents an inbound rests on ---------------------------------
+  // An inbound cites the event it arrived with by digest. That citation is the
+  // holder's own record of what it was handed, and it is the one binding over
+  // an event that is checkable at all, because the holder records after the
+  // hand-over rather than before the proof exists. Checking it needs the
+  // document, which is never published, so the holder has to have kept it.
+  if (input.retained !== undefined) {
+    const held = new Map<string, unknown>();
+    for (const d of input.retained) {
+      const id_ = (d as Record<string, unknown>)["id"];
+      if (typeof id_ === "string") held.set(id_, d);
+    }
+    for (const e of entries) {
+      for (const ref of e.evidence ?? []) {
+        if (!ref.locator) continue;
+        const doc = held.get(ref.locator);
+        if (doc === undefined) {
+          f.push({ invariant: "evidence-retained", entry: id(e),
+                   detail: `cites ${ref.locator} and did not retain it, so the digest ` +
+                           `binds a document nobody can produce` });
+          continue;
+        }
+        const actual = digestOf(doc);
+        if (actual !== ref.digestMultibase) {
+          f.push({ invariant: "evidence-retained", entry: id(e),
+                   detail: `cites ${ref.digestMultibase.slice(0, 12)} for ${ref.locator}, ` +
+                           `but the retained document digests to ${actual.slice(0, 12)}` });
+        }
+      }
     }
   }
 

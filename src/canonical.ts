@@ -8,6 +8,8 @@
  * only the cases where ECMAScript has no finite representation are refused.
  */
 
+import { sha256 } from "./hash.js";
+
 export type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
 
 function assertCanonicalisable(v: unknown, path: string): void {
@@ -51,4 +53,16 @@ export function canonicalise(value: Json, path = "$"): string {
 /** Canonical form as bytes, which is what gets hashed. */
 export function canonicalBytes(value: Json): Uint8Array {
   return new TextEncoder().encode(canonicalise(value));
+}
+
+/**
+ * The multibase digest that binds a document.
+ *
+ * JCS, SHA-256, base64url without padding, prefixed `z`. Lives here rather than
+ * in the issuing layer because an auditor has to recompute it from a retained
+ * document, and an auditor does not issue anything.
+ */
+export function digestOf(document: unknown): string {
+  const bytes = canonicalBytes(JSON.parse(JSON.stringify(document)) as Json);
+  return "z" + Buffer.from(sha256(bytes)).toString("base64url");
 }

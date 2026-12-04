@@ -14,6 +14,7 @@ import { countersign, signHead, statement } from "../src/head.js";
 import { Register } from "../src/register.js";
 import { Witness, LazyWitness } from "../src/witness.js";
 import { audit, auditInputFrom, type AuditInput } from "../src/audit.js";
+import { digestOf } from "../src/canonical.js";
 import { treeHash } from "../src/log.js";
 import { leafHash, fromHex } from "../src/hash.js";
 import { hashableEntry, type AttributeRule, type Entry } from "../src/entry.js";
@@ -77,7 +78,7 @@ test("an honest quarter passes every check", () => {
   const report = audit(auditInputFrom(reg, heads), resolve);
   assert.deepEqual(report.findings, [], JSON.stringify(report.findings, null, 1));
   assert.ok(report.ok);
-  assert.equal(report.checksRun.length, 16);
+  assert.equal(report.checksRun.length, 17);
 });
 
 /** Hand the auditor a copy with one entry's quantity edited after the fact. */
@@ -231,4 +232,36 @@ test("naming an event alongside its shipment identifier is enough", () => {
   const report = audit({ ...input, entries }, resolve);
   assert.deepEqual(report.findings.filter((x) => x.invariant === "claim-provenance"), [],
     "no digest is wanted here, and its absence is not a finding");
+});
+
+test("an inbound citing an event the register did not retain is caught", () => {
+  const { reg, heads } = quarter();
+  const event = { id: "https://smelter.example.th/dte/move-4417", moved: 12 };
+  const entries = reg.entries.map((e, i) =>
+    i === 1
+      ? { ...e, evidence: [{ role: "event" as const, issuer: "did:web:smelter.example.th",
+                             locator: event.id, digestMultibase: digestOf(event) }] }
+      : e);
+  const base = auditInputFrom(reg, heads);
+
+  // Shown the document, the citation checks out.
+  const withDoc = audit({ ...base, entries, retained: [event] }, resolve);
+  assert.deepEqual(withDoc.findings.filter((x) => x.invariant === "evidence-retained"), []);
+
+  // Shown an empty store, it does not. An event is never published, so a
+  // citation nobody can produce the document for is an assertion, not a record.
+  const without = audit({ ...base, entries, retained: [] }, resolve);
+  assert.ok(without.findings.some((x) => x.invariant === "evidence-retained"
+    && /did not retain it/.test(x.detail)), JSON.stringify(without.findings));
+
+  // Shown a different document at the same identifier, it says which way out.
+  const swapped = audit({ ...base, entries,
+                          retained: [{ ...event, moved: 20 }] }, resolve);
+  assert.ok(swapped.findings.some((x) => x.invariant === "evidence-retained"
+    && /digests to/.test(x.detail)), JSON.stringify(swapped.findings));
+
+  // Not shown a store at all, the question was not put and nothing is claimed.
+  const notAsked = audit({ ...base, entries }, resolve);
+  assert.deepEqual(notAsked.findings.filter((x) => x.invariant === "evidence-retained"), [],
+    "absent is not the same as passing, and must not be reported as a failure either");
 });
