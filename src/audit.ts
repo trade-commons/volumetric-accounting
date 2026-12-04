@@ -30,14 +30,17 @@ export interface AuditInput {
   /** Every head the register ever published, in order. */
   readonly heads: readonly Head[];
   /**
-   * The documents the register retained and handed over with the copy.
+   * Every document this register can produce: the ones it issued and the ones
+   * it was handed and kept.
    *
-   * An entry cites the event it arrived with by digest. The event is never
-   * published, so the citation can only be checked against a retained copy, and
-   * an auditor shown none cannot check it. Absent here means the question was
-   * not put, not that it passed.
+   * Both halves are needed. A seller's allocation binds the passport it issued;
+   * a buyer's inbound binds the passport and the event it received. A digest
+   * says which document was meant without bringing it back, and an event is
+   * published nowhere at all, so a binding is only checkable against a copy
+   * somebody kept. Absent here means the question was not put, not that it
+   * passed.
    */
-  readonly retained?: readonly unknown[];
+  readonly documents?: readonly unknown[];
 }
 
 export interface AuditReport {
@@ -50,7 +53,7 @@ export interface AuditReport {
 
 /** What an auditor is handed when a facility opens its books. */
 export function auditInputFrom(
-  reg: Register, heads: readonly Head[], retained?: readonly unknown[],
+  reg: Register, heads: readonly Head[], documents?: readonly unknown[],
 ): AuditInput {
   const nonces = new Map<number, Uint8Array>();
   const secrets = new Map<number, Uint8Array>();
@@ -61,7 +64,7 @@ export function auditInputFrom(
     if (s) secrets.set(e.sequence, s);
   }
   return { register: reg.id, entries: reg.entries, nonces, secrets, heads,
-           ...(retained !== undefined ? { retained } : {}) };
+           ...(documents !== undefined ? { documents } : {}) };
 }
 
 const CHECKS = [
@@ -69,7 +72,7 @@ const CHECKS = [
   "no-equivocation", "witness-signatures", "sequence-gapless", "invariants",
   "sum-root-total", "leaf-digests", "list-commitment-total", "duplicate-upstream",
   "duplicate-shipment", "unresolved-holdings", "running-total", "claim-provenance",
-  "evidence-retained",
+  "documents-retained",
 ] as const;
 
 export function audit(input: AuditInput, resolve: ResolveKey): AuditReport {
@@ -213,33 +216,43 @@ export function audit(input: AuditInput, resolve: ResolveKey): AuditReport {
     }
   }
 
-  // --- the documents an inbound rests on ---------------------------------
-  // An inbound cites the event it arrived with by digest. That citation is the
-  // holder's own record of what it was handed, and it is the one binding over
-  // an event that is checkable at all, because the holder records after the
-  // hand-over rather than before the proof exists. Checking it needs the
-  // document, which is never published, so the holder has to have kept it.
-  if (input.retained !== undefined) {
+  // --- the documents an entry binds -------------------------------------
+  // A seller's allocation binds the passport it issued. A buyer's inbound binds
+  // the passport and the event it received, and the event binding is the only
+  // one over an event that can be checked at all, because the issuer could never
+  // bind the document that travelled: it carries the proof which carries the
+  // issuer's own entry.
+  //
+  // A digest names a document without bringing it back, so every one of these
+  // is checkable only against a copy somebody kept. Shown no store, the check
+  // reports nothing: absent is not passing, and reporting a failure would
+  // accuse a register of something the auditor merely was not shown.
+  if (input.documents !== undefined) {
     const held = new Map<string, unknown>();
-    for (const d of input.retained) {
-      const id_ = (d as Record<string, unknown>)["id"];
-      if (typeof id_ === "string") held.set(id_, d);
+    for (const d of input.documents) {
+      const did = (d as Record<string, unknown>)["id"];
+      if (typeof did === "string") held.set(did, d);
     }
+    const bindings = (e: Entry): { what: string; id: string; digest: string }[] => [
+      ...(e.passport ? [{ what: "passport", id: e.passport.id,
+                          digest: e.passport.digestMultibase }] : []),
+      ...(e.evidence ?? []).flatMap((r) =>
+        r.locator ? [{ what: r.role, id: r.locator, digest: r.digestMultibase }] : []),
+    ];
     for (const e of entries) {
-      for (const ref of e.evidence ?? []) {
-        if (!ref.locator) continue;
-        const doc = held.get(ref.locator);
+      for (const b of bindings(e)) {
+        const doc = held.get(b.id);
         if (doc === undefined) {
-          f.push({ invariant: "evidence-retained", entry: id(e),
-                   detail: `cites ${ref.locator} and did not retain it, so the digest ` +
-                           `binds a document nobody can produce` });
+          f.push({ invariant: "documents-retained", entry: id(e),
+                   detail: `binds ${b.what} ${b.id} and cannot produce it, so the digest ` +
+                           `names a document nobody can check` });
           continue;
         }
         const actual = digestOf(doc);
-        if (actual !== ref.digestMultibase) {
-          f.push({ invariant: "evidence-retained", entry: id(e),
-                   detail: `cites ${ref.digestMultibase.slice(0, 12)} for ${ref.locator}, ` +
-                           `but the retained document digests to ${actual.slice(0, 12)}` });
+        if (actual !== b.digest) {
+          f.push({ invariant: "documents-retained", entry: id(e),
+                   detail: `binds ${b.what} ${b.digest.slice(0, 12)} for ${b.id}, but the ` +
+                           `document it holds digests to ${actual.slice(0, 12)}` });
         }
       }
     }

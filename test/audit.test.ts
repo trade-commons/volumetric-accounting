@@ -234,34 +234,52 @@ test("naming an event alongside its shipment identifier is enough", () => {
     "no digest is wanted here, and its absence is not a finding");
 });
 
-test("an inbound citing an event the register did not retain is caught", () => {
+test("a binding whose document cannot be produced is caught", () => {
   const { reg, heads } = quarter();
   const event = { id: "https://smelter.example.th/dte/move-4417", moved: 12 };
-  const entries = reg.entries.map((e, i) =>
-    i === 1
-      ? { ...e, evidence: [{ role: "event" as const, issuer: "did:web:smelter.example.th",
-                             locator: event.id, digestMultibase: digestOf(event) }] }
-      : e);
+  const dpp = { id: "https://smelter.example.th/dpp/real", fraction: 0.75 };
+
+  // Real refs over real documents, both kinds: a seller's allocation binds the
+  // passport it issued, and a buyer's inbound cites the event it received. The
+  // harness's own `passportFor` makes synthetic digests that match no document,
+  // which is fine for every other check and useless for this one.
+  const entries = reg.entries.map((e) => {
+    if (e.type === "inbound") {
+      return { ...e, evidence: [{ role: "event" as const, issuer: "did:web:smelter.example.th",
+                                  locator: event.id, digestMultibase: digestOf(event) }] };
+    }
+    if (e.type === "allocation" && e.passport) {
+      return { ...e, passport: { id: dpp.id, digestMultibase: digestOf(dpp) } };
+    }
+    return e;
+  });
   const base = auditInputFrom(reg, heads);
+  const findings = (r: ReturnType<typeof audit>) =>
+    r.findings.filter((x) => x.invariant === "documents-retained");
 
-  // Shown the document, the citation checks out.
-  const withDoc = audit({ ...base, entries, retained: [event] }, resolve);
-  assert.deepEqual(withDoc.findings.filter((x) => x.invariant === "evidence-retained"), []);
+  // Shown both documents, every binding checks out.
+  assert.deepEqual(
+    findings(audit({ ...base, entries, documents: [event, dpp] }, resolve)), [],
+    JSON.stringify(findings(audit({ ...base, entries, documents: [event, dpp] }, resolve))));
 
-  // Shown an empty store, it does not. An event is never published, so a
-  // citation nobody can produce the document for is an assertion, not a record.
-  const without = audit({ ...base, entries, retained: [] }, resolve);
-  assert.ok(without.findings.some((x) => x.invariant === "evidence-retained"
-    && /did not retain it/.test(x.detail)), JSON.stringify(without.findings));
+  // Produce the passport but not the event and only the event citation fails,
+  // which is the case that distinguishes the two bindings.
+  const noEvent = findings(audit({ ...base, entries, documents: [dpp] }, resolve));
+  assert.ok(noEvent.length > 0 && noEvent.every((x) => /dte\/move-4417/.test(x.detail)),
+    JSON.stringify(noEvent));
 
-  // Shown a different document at the same identifier, it says which way out.
-  const swapped = audit({ ...base, entries,
-                          retained: [{ ...event, moved: 20 }] }, resolve);
-  assert.ok(swapped.findings.some((x) => x.invariant === "evidence-retained"
-    && /digests to/.test(x.detail)), JSON.stringify(swapped.findings));
+  // Produce nothing and both fail.
+  const neither = findings(audit({ ...base, entries, documents: [] }, resolve));
+  assert.ok(neither.some((x) => /binds passport/.test(x.detail)));
+  assert.ok(neither.some((x) => /binds event/.test(x.detail)));
 
-  // Not shown a store at all, the question was not put and nothing is claimed.
-  const notAsked = audit({ ...base, entries }, resolve);
-  assert.deepEqual(notAsked.findings.filter((x) => x.invariant === "evidence-retained"), [],
+  // Produce a different document at the same identifier and the check says
+  // which way out it is, rather than only that something differs.
+  const altered = findings(audit(
+    { ...base, entries, documents: [{ ...event, moved: 20 }, dpp] }, resolve));
+  assert.ok(altered.some((x) => /digests to/.test(x.detail)), JSON.stringify(altered));
+
+  // Shown no store at all, the question was not put and nothing is claimed.
+  assert.deepEqual(findings(audit({ ...base, entries }, resolve)), [],
     "absent is not the same as passing, and must not be reported as a failure either");
 });

@@ -315,12 +315,27 @@ export class Register {
   }
 
   /** 3. Receive: an inbound holding, which draws down nothing. */
-  receive(a: Common & { readonly derivedFrom?: string; readonly shipmentId?: string }): Entry {
+  receive(a: Common & {
+    readonly derivedFrom?: string;
+    readonly shipmentId?: string;
+    /**
+     * The passport the delivery arrived with, bound by digest.
+     *
+     * The mirror of the seller binding the one it issued. Both books then
+     * commit to the same document under their own witnessed heads, written by
+     * parties sharing no key, which is what lets an auditor reproduce the
+     * derived figure from either side's copy.
+     */
+    readonly passport?: DocumentRef;
+    readonly event?: EventRef;
+  }): Entry {
     this.#requireOpenPeriod("receive");
     return this.#append({
       type: "inbound", attribute: a.attribute ?? [], quantity: a.quantity, ...rest(a),
       ...(a.derivedFrom ? { derivedFrom: a.derivedFrom } : {}),
       ...(a.shipmentId ? { shipmentId: a.shipmentId } : {}),
+      ...(a.passport ? { passport: a.passport } : {}),
+      ...(a.event ? { event: a.event } : {}),
     });
   }
 
@@ -415,6 +430,8 @@ export class Register {
     readonly remainderFrom?: string;
     readonly shipmentId?: string;
     readonly evidence?: readonly EvidenceRef[];
+    readonly passport?: DocumentRef;
+    readonly event?: EventRef;
   }): DerivedAllocation {
     const quantity = attributedQuantity(a.fraction, a.volume);
     const common = {
@@ -422,6 +439,12 @@ export class Register {
       ...(a.massBasis ? { massBasis: a.massBasis } : {}),
       ...(a.shipmentId ? { shipmentId: a.shipmentId } : {}),
       ...(a.evidence ? { evidence: a.evidence } : {}),
+      // Both lines of a blended delivery bind the same documents. The
+      // unclaimed remainder came in the same shipment under the same passport,
+      // and a book that bound them only to the claimed line would be unable to
+      // show where the rest of the volume came from.
+      ...(a.passport ? { passport: a.passport } : {}),
+      ...(a.event ? { event: a.event } : {}),
     };
     const claim = this.receive({
       ...common, attribute: [a.attribute], quantity,
