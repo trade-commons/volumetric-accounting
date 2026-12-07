@@ -58,6 +58,18 @@ export interface Declaration {
   readonly witnesses?: readonly string[];
   readonly sumRootSchedule?: "period-close" | "fixed-interval";
   readonly emissionsMethod?: "location-based" | "market-based";
+  /**
+   * Origins the scheme excludes, and the rule that names them.
+   *
+   * The register holds the list because it has to compute against it. Only the
+   * scheme reference and the resulting quantity are published, so a reader
+   * learns whether the rule was met and nothing about where the material
+   * actually came from.
+   */
+  readonly excludedOrigins?: {
+    readonly scheme: string;
+    readonly countries: readonly string[];
+  };
 }
 
 interface Common {
@@ -264,6 +276,48 @@ export class Register {
    * holdings is commingling: it is the operation mass balance exists to permit
    * and the one segregation exists to forbid.
    */
+  /**
+   * The origins a drawdown carries, which depends on the declared custody model.
+   *
+   * Origin is a property of physical material and entitlement is an accounting
+   * construct, so the two part company exactly where the custody model says
+   * they do. Under segregation the output lot is an input lot, so it carries
+   * that lot's origins and no others. Under mass balance the material was
+   * blended, so what ships came out of the whole pool and carries every origin
+   * in it, including ones that arrived under a different attribute or under
+   * none.
+   *
+   * That second case is the one worth stating, because the lineage reading is
+   * the tempting one and it is wrong: tracing the entitlement back through its
+   * parents would let a certified line read clean while a contaminated
+   * delivery sat in the unattributed pool it was physically blended with. The
+   * set widens and never narrows, so one contaminated delivery reaches
+   * everything the facility ships afterwards, which is the whole content of an
+   * exclusion being all or nothing.
+   */
+  #originOf(attribute: readonly string[], parent: readonly ParentRef[]): string[] {
+    const segregated = attribute.some((a) => this.rules.get(a)?.custodyModel === "segregated");
+    const seen = new Set<string>();
+    if (segregated) {
+      for (const p of parent) {
+        const e = this.#entries[Number(p.entry.split("#")[1]) - 1];
+        for (const c of e?.origin ?? []) seen.add(c);
+      }
+      return [...seen].sort();
+    }
+    const from = this.periodOpenedAt();
+    const unit = parent.length
+      ? this.#entries[Number(parent[0]!.entry.split("#")[1]) - 1]?.unit
+      : undefined;
+    for (const e of this.#entries) {
+      if (e.sequence <= from) continue;
+      if (e.type !== "inbound" && e.type !== "genesis") continue;
+      if (unit && e.unit !== unit) continue;
+      for (const c of e.origin ?? []) seen.add(c);
+    }
+    return [...seen].sort();
+  }
+
   #checkCustody(
     attribute: readonly string[], parent: readonly ParentRef[], shipmentId?: string,
   ): void {
@@ -358,16 +412,22 @@ export class Register {
       balancingPeriod: d.balancingPeriod,
       ...(d.witnesses ? { witnesses: d.witnesses } : {}),
       sumRootSchedule: d.sumRootSchedule ?? "period-close",
+      ...(d.excludedOrigins ? { excludedOrigins: d.excludedOrigins } : {}),
       ...(d.emissionsMethod ? { emissionsMethod: d.emissionsMethod } : {}),
     });
   }
 
   /** 2. Issue: origination, where the attribute is created here. */
-  issue(a: Common & { readonly sourceAssessment?: DocumentRef }): Entry {
+  issue(a: Common & {
+    readonly sourceAssessment?: DocumentRef;
+    /** Where this facility's own production comes from. */
+    readonly origin?: readonly string[];
+  }): Entry {
     this.#requireOpenPeriod("issue");
     return this.#append({
       type: "genesis", attribute: a.attribute ?? [], quantity: a.quantity,
       ...rest(a), ...(a.sourceAssessment ? { sourceAssessment: a.sourceAssessment } : {}),
+      ...(a.origin?.length ? { origin: a.origin } : {}),
     });
   }
 
@@ -385,6 +445,8 @@ export class Register {
      */
     readonly passport?: DocumentRef;
     readonly event?: EventRef;
+    /** Where the material came from, as the supplier's passport states it. */
+    readonly origin?: readonly string[];
   }): Entry {
     this.#requireOpenPeriod("receive");
     return this.#append({
@@ -393,6 +455,7 @@ export class Register {
       ...(a.shipmentId ? { shipmentId: a.shipmentId } : {}),
       ...(a.passport ? { passport: a.passport } : {}),
       ...(a.event ? { event: a.event } : {}),
+      ...(a.origin?.length ? { origin: a.origin } : {}),
     });
   }
 
@@ -415,8 +478,10 @@ export class Register {
     const attribute = a.attribute ?? [];
     const parent = a.from ?? this.#draw(attribute, a.quantity, "allocate");
     this.#checkCustody(attribute, parent, a.shipmentId);
+    const origin = this.#originOf(attribute, parent);
     const e = this.#append({
       type: "allocation", attribute, quantity: a.quantity, parent,
+      ...(origin.length ? { origin } : {}),
       counterparty: a.counterparty, ...rest(a),
       ...(a.shipmentId ? { shipmentId: a.shipmentId } : {}),
       ...(a.passport ? { passport: a.passport } : {}),
@@ -490,6 +555,7 @@ export class Register {
     readonly evidence?: readonly EvidenceRef[];
     readonly passport?: DocumentRef;
     readonly event?: EventRef;
+    readonly origin?: readonly string[];
   }): DerivedAllocation {
     const quantity = attributedQuantity(a.fraction, a.volume);
     const common = {
@@ -497,6 +563,8 @@ export class Register {
       ...(a.massBasis ? { massBasis: a.massBasis } : {}),
       ...(a.shipmentId ? { shipmentId: a.shipmentId } : {}),
       ...(a.evidence ? { evidence: a.evidence } : {}),
+      // Both lines of a blended delivery came from the same places.
+      ...(a.origin?.length ? { origin: a.origin } : {}),
       // Both lines of a blended delivery bind the same documents. The
       // unclaimed remainder came in the same shipment under the same passport,
       // and a book that bound them only to the claimed line would be unable to
@@ -672,6 +740,29 @@ export class Register {
              && (attribute === null
                  ? e.attribute.length === 0
                  : e.attribute.includes(attribute)));
+    // The exclusion is over the whole pool, not over this commitment's scope.
+    // Contamination is physical: a facility that took one delivery from an
+    // excluded origin blended it into everything measured the same way, so an
+    // attributed scope cannot be clean while the pool it sits in is not. An
+    // earlier version of this computed it per scope, which made a certified
+    // commitment read zero while the unattributed one beside it carried the
+    // contaminated delivery, and that is precisely the claim the rule exists to
+    // refuse. The figure is therefore identical on every commitment sharing a
+    // unit, and it carries its own denominator so it cannot be read as a share
+    // of the scope it appears on.
+    const declared = this.#entries[this.periodOpenedAt() - 1]?.excludedOrigins;
+    const pool = this.#entries.filter(
+      (e) => e.type === "inbound" && e.sequence > from && e.unit === unitOf(inbound));
+    const excluded = declared && pool.length
+      ? {
+          scheme: declared.scheme,
+          quantity: round(pool
+            .filter((e) => (e.origin ?? []).some((c) => declared.countries.includes(c)))
+            .reduce((t, e) => t + (e.quantity ?? 0), 0)),
+          pool: round(pool.reduce((t, e) => t + (e.quantity ?? 0), 0)),
+        }
+      : undefined;
+
     const profile = { signedEvent: 0, committedDocument: 0, uncommittedDocument: 0, typedIn: 0 };
     for (const e of inbound) {
       if (e.evidence?.some((v) => v.role === "event" && v.issuer)) profile.signedEvent += 1;
@@ -689,6 +780,9 @@ export class Register {
       ...(bases.size === 1 ? { massBasis: [...bases][0] as string } : {}),
       evidenceProfile: profile,
       mapping: inbound.map((e, i) => ({ leaf: i + 1, sequence: e.sequence })),
+      ...(excluded
+        ? { excluded: { ...excluded, ...(units.size === 1 ? { unit: [...units][0] as string } : {}) } }
+        : {}),
     };
   }
 
@@ -792,6 +886,11 @@ function rest(a: Common) {
     ...(a.massBasis ? { massBasis: a.massBasis } : {}),
     ...(a.evidence ? { evidence: a.evidence } : {}),
   };
+}
+
+/** The unit a scope is measured in, which is the pool it belongs to. */
+function unitOf(entries: readonly Entry[]): string | undefined {
+  return entries.find((e) => e.unit)?.unit;
 }
 
 function round(n: number): number {

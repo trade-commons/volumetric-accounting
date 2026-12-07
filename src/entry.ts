@@ -174,6 +174,33 @@ export interface ListContent {
     readonly typedIn: number;
   };
   readonly mapping: readonly { readonly leaf: number; readonly sequence: number }[];
+  /**
+   * How much of this arrived from the scheme's excluded set.
+   *
+   * The whole exclusion claim, in one number. The set is named by reference
+   * rather than enumerated, so no sourcing geography leaks, and the figure is
+   * normally zero. It is not an attribute and is not allocated: one
+   * contaminated input and no output is clean, so what matters is a property of
+   * everything that arrived rather than a quantity to apportion.
+   *
+   * De minimis needs nothing extra. Publish the quantity and let the scheme's
+   * threshold decide conformance, rather than compiling the threshold in here.
+   */
+  readonly excluded?: {
+    readonly scheme: string;
+    readonly quantity: number;
+    /**
+     * Everything measured this way that arrived, which is what the quantity is
+     * a share of.
+     *
+     * The exclusion is over the pool and not over this commitment's scope, so
+     * the figure is the same on every commitment sharing a unit. Without the
+     * denominator a reader would take it as a share of the scope it appears on,
+     * which is the misreading the rule exists to prevent.
+     */
+    readonly pool: number;
+    readonly unit?: string;
+  };
 }
 
 export interface Entry {
@@ -226,12 +253,31 @@ export interface Entry {
    */
   readonly event?: EventRef;
   readonly evidence?: readonly EvidenceRef[];
+  /**
+   * Where the material in this entry came from, as country codes.
+   *
+   * A set rather than a value, because a blended holding came from several
+   * places and saying otherwise would be the thing this field exists to catch.
+   * It travels: a mine's own production carries its country, and an allocation
+   * carries the union of the origins it drew on, so the set widens downstream
+   * and never narrows.
+   *
+   * Only the exclusion is safely published. The set itself is sourcing
+   * geography, and in a concentrated chain a country names the supplier, so it
+   * stays in the book and the commitment publishes one number against it.
+   */
+  readonly origin?: readonly string[];
   readonly nonce?: string;
   /** Declarations, on `period-open` only. */
   readonly rules?: readonly AttributeRule[];
   readonly balancingPeriod?: { readonly from: string; readonly to: string };
   readonly witnesses?: readonly string[];
   readonly sumRootSchedule?: "period-close" | "fixed-interval";
+  /** Origins the scheme excludes, on `period-open` only. Never published. */
+  readonly excludedOrigins?: {
+    readonly scheme: string;
+    readonly countries: readonly string[];
+  };
   readonly emissionsMethod?: "location-based" | "market-based";
   /** On `sum-root` only, and public by rule. */
   readonly sumRoot?: SumRootContent;
