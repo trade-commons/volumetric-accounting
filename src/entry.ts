@@ -50,6 +50,38 @@ export interface AttributeRule {
   readonly referenceCriteria?: string;
 }
 
+/**
+ * Whether a rule declaration is coherent, before a period opens on it.
+ *
+ * These are the design's own statements and none of them was enforced. They
+ * belong at declaration time rather than at allocation, because an incoherent
+ * rule set is not a bad entry, it is a period that should never have opened:
+ * every figure struck under it would be uninterpretable in the same way.
+ */
+export function checkRule(r: AttributeRule): void {
+  // A burden may never be elective. Choosing where to put your emissions is how
+  // a low-carbon product and an unlabelled high-carbon one leave the same
+  // furnace, so a burden is proportional, or causal where the sub-process is
+  // genuinely separable.
+  if (r.direction === "burden" && r.apportionment === "elective") {
+    throw new EntryError(
+      `${r.attribute}: a burden cannot be apportioned electively. Choosing which output carries ` +
+      `an emission is how a low-carbon product and an unlabelled high-carbon one leave the same ` +
+      `furnace. Use proportional, or causal where the sub-process is separable.`);
+  }
+  // Elective apportionment is a property of mass balance. Under segregation
+  // there is nothing to elect, since the attribute travels with the physical
+  // lot; under controlled blending the ratio is declared, which is what makes
+  // it controlled.
+  if (r.apportionment === "elective" && r.custodyModel !== "mass-balance") {
+    throw new EntryError(
+      `${r.attribute}: elective apportionment belongs to mass balance, not to ` +
+      `${r.custodyModel}. Under segregation the attribute travels with the lot and there is ` +
+      `nothing to elect; under controlled blending the ratio is declared, which is what makes ` +
+      `it controlled.`);
+  }
+}
+
 export interface EvidenceRef {
   readonly role: "despatch-advice" | "weighbridge-ticket" | "assay-certificate"
     | "assessment" | "event" | "other";

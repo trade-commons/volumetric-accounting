@@ -14,7 +14,7 @@ import { statement, type HeadStatement } from "./head.js";
 import { buildSumTree, leafDigest, leafNonce, sumInclusionProof,
          type SumNode } from "./sumtree.js";
 import { check, materialBalance, attributeBalance, type Finding } from "./balance.js";
-import { attributedQuantity, hashableEntry, validateEntry, TERMINAL,
+import { checkRule, attributedQuantity, hashableEntry, validateEntry, TERMINAL,
          type AttributeRule, type Entry, type EntryType, type EvidenceRef,
          type DocumentRef, type EventRef, type ListContent, type LossReason,
          type ParentRef } from "./entry.js";
@@ -197,6 +197,24 @@ export class Register {
         ". Nothing ships until there is a holding to draw it from.");
     }
 
+    // Under segregation the drawdown comes out of one lot, because the output
+    // lot is an input lot or a part of one. The pro-rata spread below is mass
+    // balance behaviour: it is the right default where quantities are fungible
+    // and the wrong one where they are not, and leaving it to the caller to
+    // pass an explicit parent would make the declared model advisory again.
+    const segregated = attribute.some((a) => this.rules.get(a)?.custodyModel === "segregated");
+    if (segregated) {
+      const lot = hs.find((h) => h.available + 1e-9 >= quantity);
+      if (!lot) {
+        const largest = hs.reduce((a, h) => Math.max(a, h.available), 0);
+        throw new RefusedError("custody-model",
+          `${what}: ${attribute.join(", ")} is declared segregated and no single holding covers ` +
+          `${quantity}. The largest is ${round(largest)}. Under segregation an allocation comes ` +
+          `out of one lot, so this needs splitting across shipments or the model is wrong.`);
+      }
+      return [{ entry: lot.id, quantity }];
+    }
+
     const tiers = new Map<string, Holding[]>();
     for (const h of hs) {
       const key = `${h.entry.attribute.length}:${[...h.entry.attribute].sort().join(",")}`;
@@ -229,6 +247,44 @@ export class Register {
   }
 
   // ------------------------------------------------------------- the appending
+  /**
+   * What the declared custody model forbids, at the point of writing.
+   *
+   * The model was declared on every rule, published in the facility record and
+   * read nowhere, so a register would accept `segregated` and then do
+   * mass-balance arithmetic without objecting. A declared model that nothing
+   * enforces is a claim rather than a control, and it is the claim a reader
+   * leans on hardest: the whole difference between "an equivalent quantity was
+   * certified" and "this is the material" is which model applies.
+   *
+   * Two things are checkable here and both come from the design. Segregation
+   * binds an allocation to a physical movement, so it needs the shipment
+   * identifier that mass balance deliberately does without. And segregation
+   * means the output lot is an input lot or a part of one, so drawing on two
+   * holdings is commingling: it is the operation mass balance exists to permit
+   * and the one segregation exists to forbid.
+   */
+  #checkCustody(
+    attribute: readonly string[], parent: readonly ParentRef[], shipmentId?: string,
+  ): void {
+    for (const a of attribute) {
+      const rule = this.rules.get(a);
+      if (!rule || rule.custodyModel !== "segregated") continue;
+      if (!shipmentId) {
+        throw new RefusedError("custody-model",
+          `${a} is declared segregated, so an allocation names the movement it travelled on. ` +
+          `Under mass balance the shipment and the entitlement come apart deliberately; under ` +
+          `segregation they are the same thing.`);
+      }
+      if (parent.length > 1) {
+        throw new RefusedError("custody-model",
+          `${a} is declared segregated and this allocation draws on ${parent.length} holdings. ` +
+          `Commingling is what mass balance permits and segregation forbids, so the output lot ` +
+          `has to be one input lot or a part of one.`);
+      }
+    }
+  }
+
   #append(partial: Omit<Entry, "register" | "sequence" | "recordedAt">): Entry {
     const entry: Entry = {
       register: this.id,
@@ -296,6 +352,7 @@ export class Register {
     if (this.periodOpenedAt() > 0) {
       throw new RefusedError("append-only", "this register already has an open period");
     }
+    for (const r of d.rules) checkRule(r);
     return this.#append({
       type: "period-open", attribute: [], rules: d.rules,
       balancingPeriod: d.balancingPeriod,
@@ -357,6 +414,7 @@ export class Register {
     this.#requireOpenPeriod("allocate");
     const attribute = a.attribute ?? [];
     const parent = a.from ?? this.#draw(attribute, a.quantity, "allocate");
+    this.#checkCustody(attribute, parent, a.shipmentId);
     const e = this.#append({
       type: "allocation", attribute, quantity: a.quantity, parent,
       counterparty: a.counterparty, ...rest(a),

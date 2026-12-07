@@ -372,3 +372,93 @@ test("a period cannot be opened twice over, or closed when none is open", () => 
   reg.closePeriod();
   assert.throws(() => reg.closePeriod(), /already closed/);
 });
+
+test("a declared custody model is enforced, not merely recorded", () => {
+  const seg = `${CERT}/segregated`;
+  const dpp = { id: "https://smelter.example.th/dpp/lot-a",
+                digestMultibase: "z" + createHash("sha256").update("lot-a").digest("base64url") };
+  const rules: AttributeRule[] = [{
+    attribute: seg, kind: "mass-share", direction: "benefit",
+    custodyModel: "segregated", apportionment: "proportional", unit: "TNE",
+  }];
+  const open = () => {
+    const reg = makeRegister();
+    reg.openPeriod({ rules, balancingPeriod: { from: "2026-01-01", to: "2026-03-31" } });
+    return reg;
+  };
+
+  // Segregation binds an allocation to a physical movement. Under mass balance
+  // the shipment and the entitlement come apart deliberately; under
+  // segregation they are the same thing, so the identifier is not optional.
+  const a = open();
+  a.receive({ attribute: [seg], quantity: 100, unit: "TNE", massBasis: "contained-dry" });
+  assert.throws(
+    () => a.allocate({ attribute: [seg], quantity: 10, unit: "TNE", counterparty: "did:web:buyer.example", passport: dpp }),
+    /segregated.*names the movement/s,
+    "an allocation under segregation has to name its shipment");
+
+  // And segregation means the output lot is an input lot or a part of one, so
+  // drawing on two holdings is commingling: the operation mass balance exists
+  // to permit and segregation exists to forbid.
+  const b = open();
+  b.receive({ attribute: [seg], quantity: 60, unit: "TNE", massBasis: "contained-dry" });
+  b.receive({ attribute: [seg], quantity: 60, unit: "TNE", massBasis: "contained-dry" });
+  assert.throws(
+    () => b.allocate({ attribute: [seg], quantity: 100, unit: "TNE",
+                       counterparty: "did:web:buyer.example", shipmentId: "urn:uuid:s1",
+                       passport: dpp }),
+    /no single holding covers 100. The largest is 60/,
+    "100 tonnes cannot come out of two 60 tonne lots and still be segregated");
+
+  // And the explicit-parent path is guarded too, since a caller can bypass the
+  // drawdown entirely by naming the holdings itself.
+  const holdings = b.holdings([seg]);
+  assert.throws(
+    () => b.allocate({ attribute: [seg], quantity: 100, unit: "TNE",
+                       counterparty: "did:web:buyer.example", shipmentId: "urn:uuid:s1", passport: dpp,
+                       from: holdings.map((h) => ({ entry: h.id, quantity: 50 })) }),
+    /draws on 2 holdings/,
+    "naming two lots by hand is the same commingling");
+
+  // Drawing within one lot is the whole point and stays allowed.
+  const c = open();
+  c.receive({ attribute: [seg], quantity: 60, unit: "TNE", massBasis: "contained-dry" });
+  c.receive({ attribute: [seg], quantity: 60, unit: "TNE", massBasis: "contained-dry" });
+  const ok = c.allocate({ attribute: [seg], quantity: 40, unit: "TNE",
+                          counterparty: "did:web:buyer.example", shipmentId: "urn:uuid:s2",
+                          passport: dpp });
+  assert.equal(ok.parent?.length, 1, "one lot, partly shipped");
+
+  // Mass balance is untouched: blending is what it is for.
+  const m = makeRegister();
+  m.openPeriod({ rules: RULES, balancingPeriod: { from: "2026-01-01", to: "2026-03-31" } });
+  m.receive({ attribute: [CERT], quantity: 60, unit: "TNE", massBasis: "contained-dry" });
+  m.receive({ attribute: [CERT], quantity: 60, unit: "TNE", massBasis: "contained-dry" });
+  const blended = m.allocate({ attribute: [CERT], quantity: 100, unit: "TNE",
+                               counterparty: "did:web:buyer.example", passport: dpp });
+  assert.equal(blended.parent?.length, 2, "two lots, one allocation, and no shipment named");
+});
+
+test("an incoherent rule set cannot open a period", () => {
+  const r = () => makeRegister();
+  const period = { from: "2026-01-01", to: "2026-03-31" };
+
+  // A burden may never be elective. Choosing which output carries an emission
+  // is how a low-carbon product and an unlabelled high-carbon one leave the
+  // same furnace.
+  assert.throws(() => r().openPeriod({ balancingPeriod: period, rules: [{
+    attribute: "https://schemes.example.org/ghg/cradle-to-gate", kind: "burden",
+    direction: "burden", custodyModel: "mass-balance", apportionment: "elective",
+    unit: "TCO2E",
+  }] }), /burden cannot be apportioned electively/);
+
+  // Elective apportionment belongs to mass balance. Under segregation the
+  // attribute travels with the lot and there is nothing to elect.
+  assert.throws(() => r().openPeriod({ balancingPeriod: period, rules: [{
+    attribute: CERT, kind: "mass-share", direction: "benefit",
+    custodyModel: "segregated", apportionment: "elective", unit: "TNE",
+  }] }), /elective apportionment belongs to mass balance/);
+
+  // The combinations the design does allow still open.
+  r().openPeriod({ balancingPeriod: period, rules: RULES });
+});
