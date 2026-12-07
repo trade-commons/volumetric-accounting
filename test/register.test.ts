@@ -462,3 +462,56 @@ test("an incoherent rule set cannot open a period", () => {
   // The combinations the design does allow still open.
   r().openPeriod({ balancingPeriod: period, rules: RULES });
 });
+
+test("a movement writes its sibling entries so they cannot disagree", () => {
+  const r = makeRegister();
+  r.openPeriod({ rules: RULES, balancingPeriod: { from: "2026-01-01", to: "2026-03-31" } });
+
+  // One arrival, two scopes, two units: the concentrate and the carbon that
+  // came with it. Everything belonging to the movement rather than to a
+  // quantity is derived once and stamped on both.
+  const lines = r.movement({
+    kind: "inbound",
+    shipmentId: "urn:uuid:9f2c7a41-6b0e-4d93-ac55-7e1b0d884f02",
+    origin: ["CL"],
+    evidence: [{ role: "despatch-advice", digestMultibase: "zAAA" }],
+    lines: [
+      { attribute: [CERT], quantity: 600, unit: "TNE", massBasis: "contained-dry",
+        derivedFrom: "did:web:mine.example.cl#4" },
+      { attribute: ["https://schemes.example.org/ghg/cradle-to-gate"],
+        quantity: 1440, unit: "TCO2E", derivedFrom: "did:web:mine.example.cl#5" },
+    ],
+  });
+
+  assert.equal(lines.length, 2);
+  for (const k of ["shipmentId", "origin"] as const) {
+    assert.deepEqual(lines[0]![k], lines[1]![k], `${k} drifted between siblings`);
+  }
+  // The drift this exists to stop: an origin on the concentrate line and none
+  // on the carbon line beside it, which is what the scenario's books carried.
+  assert.deepEqual(lines[1]!.origin, ["CL"], "the carbon came from the same place");
+
+  // What genuinely differs still does.
+  assert.notDeepEqual(lines[0]!.attribute, lines[1]!.attribute);
+  assert.notEqual(lines[0]!.unit, lines[1]!.unit);
+  assert.notEqual(lines[0]!.derivedFrom, lines[1]!.derivedFrom);
+
+  // A line may cite more evidence than the movement, never less.
+  const extra = r.movement({
+    kind: "inbound", shipmentId: "urn:uuid:b2",
+    evidence: [{ role: "despatch-advice", digestMultibase: "zBBB" }],
+    lines: [
+      { attribute: [CERT], quantity: 10, unit: "TNE", massBasis: "contained-dry",
+        evidence: [{ role: "assessment", digestMultibase: "zCCC", issuer: "did:web:cab" }] },
+      { attribute: [], quantity: 5, unit: "TNE", massBasis: "contained-dry" },
+    ],
+  });
+  assert.deepEqual(extra[0]!.evidence?.map((e) => e.digestMultibase), ["zBBB", "zCCC"]);
+  assert.deepEqual(extra[1]!.evidence?.map((e) => e.digestMultibase), ["zBBB"]);
+
+  // Entitlement leaving names who it went to, or it is not a movement.
+  assert.throws(() => r.movement({
+    kind: "allocation", shipmentId: "urn:uuid:b3",
+    lines: [{ attribute: [CERT], quantity: 1, unit: "TNE" }],
+  }), /names who it went to/);
+});

@@ -467,6 +467,78 @@ export class Register {
    * this entry. Use `allocateDerived` where the figure should come out of the
    * passport's fraction rather than being passed in.
    */
+  /**
+   * One physical movement, written as its scope entries in a single act.
+   *
+   * A movement produces several entries: one per attribute scope, and one per
+   * unit, because a leaf carries one quantity and a total needs one unit. Those
+   * siblings share everything that belongs to the movement rather than to a
+   * quantity -- who it was with, the documents, where the material came from,
+   * the despatch identifier -- and nothing held them together but the
+   * convention that a caller would write the same values twice.
+   *
+   * It drifted, which is what this exists to stop: the concentrate line of an
+   * arrival carried an origin and the carbon line beside it did not, and the
+   * claim line cited the supplier's assessment while its sibling cited only the
+   * despatch. Here the shared properties are derived once and stamped on every
+   * line, so a line cannot carry its own and cannot disagree.
+   *
+   * It is an API guarantee and not a structural one: a book assembled by some
+   * other implementation can still contain anything, which is why the audit
+   * checks what a copy contains rather than trusting how it was made. That is
+   * the division this design uses everywhere, and the movement is not given an
+   * entry of its own because it already has a first-class representation in the
+   * traceability event, and a second one inside the ledger would be a copy.
+   */
+  movement(m: {
+    readonly kind: "inbound" | "allocation";
+    readonly shipmentId: string;
+    /** Shared. The other side of the movement, required when entitlement leaves. */
+    readonly counterparty?: string;
+    readonly passport?: DocumentRef;
+    readonly event?: EventRef;
+    readonly origin?: readonly string[];
+    /** Shared evidence. A line may cite more, never less. */
+    readonly evidence?: readonly EvidenceRef[];
+    readonly lines: readonly {
+      readonly attribute?: readonly string[];
+      readonly quantity: number;
+      readonly unit?: string;
+      readonly massBasis?: string;
+      /** Per line, because each scope draws on a different upstream entry. */
+      readonly derivedFrom?: string;
+      readonly from?: readonly ParentRef[];
+      /** In addition to the movement's own, not instead of it. */
+      readonly evidence?: readonly EvidenceRef[];
+    }[];
+  }): Entry[] {
+    if (m.kind === "allocation" && !m.counterparty) {
+      throw new RefusedError("allocation-bound",
+        "a movement that allocates entitlement names who it went to");
+    }
+    const shared = {
+      shipmentId: m.shipmentId,
+      ...(m.passport ? { passport: m.passport } : {}),
+      ...(m.event ? { event: m.event } : {}),
+      ...(m.origin?.length ? { origin: m.origin } : {}),
+    };
+    return m.lines.map((l) => {
+      const evidence = [...(m.evidence ?? []), ...(l.evidence ?? [])];
+      const line = {
+        attribute: l.attribute ?? [],
+        quantity: l.quantity,
+        ...(l.unit ? { unit: l.unit } : {}),
+        ...(l.massBasis ? { massBasis: l.massBasis } : {}),
+        ...(evidence.length ? { evidence } : {}),
+        ...shared,
+      };
+      return m.kind === "inbound"
+        ? this.receive({ ...line, ...(l.derivedFrom ? { derivedFrom: l.derivedFrom } : {}) })
+        : this.allocate({ ...line, counterparty: m.counterparty!,
+                          ...(l.from ? { from: l.from } : {}) });
+    });
+  }
+
   allocate(a: Common & {
     readonly counterparty: string;
     readonly shipmentId?: string;
