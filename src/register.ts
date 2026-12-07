@@ -472,13 +472,34 @@ export class Register {
   }
 
   /** 6. Acquit: quantification stops here and the chain ends. */
-  acquit(a: Common & { readonly counterparty?: string }): Entry {
+  /**
+   * Retire entitlement. Terminal: nothing is drawn from this again.
+   *
+   * It takes the same references an allocation does, and for a stronger reason.
+   * An allocation is corroborated by the holder it went to, who keeps its own
+   * entry and can contradict the seller. An acquittal goes to a party that
+   * keeps no book by definition, so nobody downstream will ever contradict it.
+   * That made it the thinnest line in the register and the only terminal one,
+   * which is the combination a facility would reach for if it wanted
+   * entitlement to disappear quietly. Goods still moved, so there is still a
+   * despatch to name and a shipment identifier to carry.
+   */
+  acquit(a: Common & {
+    readonly counterparty?: string;
+    readonly shipmentId?: string;
+    readonly passport?: DocumentRef;
+    readonly event?: EventRef;
+  }): Entry {
     this.#requireOpenPeriod("acquit");
     const attribute = a.attribute ?? [];
     return this.#append({
       type: "acquittal", attribute, quantity: a.quantity,
       parent: this.#draw(attribute, a.quantity, "acquit"),
-      ...(a.counterparty ? { counterparty: a.counterparty } : {}), ...rest(a),
+      ...(a.counterparty ? { counterparty: a.counterparty } : {}),
+      ...(a.shipmentId ? { shipmentId: a.shipmentId } : {}),
+      ...(a.passport ? { passport: a.passport } : {}),
+      ...(a.event ? { event: a.event } : {}),
+      ...rest(a),
     });
   }
 
