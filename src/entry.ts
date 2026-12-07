@@ -156,7 +156,17 @@ export interface Entry {
   readonly massBasis?: string;
   readonly parent?: readonly ParentRef[];
   readonly derivedFrom?: string;
-  readonly sourceAssessment?: string;
+  /**
+   * The assessment that bounds what was originated here, bound by digest.
+   *
+   * A bare identifier would be the one loose reference in a register where
+   * every other document is bound: a buyer downstream binds this same
+   * credential by digest when it travels, so the origin naming it loosely and
+   * everyone after naming it tightly is the wrong way round. An assessment is
+   * published at an address its issuer controls, like a passport, so the same
+   * argument applies to it.
+   */
+  readonly sourceAssessment?: DocumentRef;
   readonly counterparty?: string;
   readonly shipmentId?: string;
   readonly reason?: LossReason;

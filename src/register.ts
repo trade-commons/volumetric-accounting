@@ -306,7 +306,7 @@ export class Register {
   }
 
   /** 2. Issue: origination, where the attribute is created here. */
-  issue(a: Common & { readonly sourceAssessment?: string }): Entry {
+  issue(a: Common & { readonly sourceAssessment?: DocumentRef }): Entry {
     this.#requireOpenPeriod("issue");
     return this.#append({
       type: "genesis", attribute: a.attribute ?? [], quantity: a.quantity,
@@ -524,7 +524,7 @@ export class Register {
   }
 
   /** 9. Correct: a superseding assessment, since a written entry is never rewritten. */
-  correct(a: Common & { readonly sourceAssessment: string }): Entry {
+  correct(a: Common & { readonly sourceAssessment: DocumentRef }): Entry {
     this.#requireOpenPeriod("correct");
     return this.#append({
       type: "correction", attribute: a.attribute ?? [], quantity: a.quantity,
