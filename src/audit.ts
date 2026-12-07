@@ -193,14 +193,22 @@ export function audit(input: AuditInput, resolve: ResolveKey): AuditReport {
     // against every inbound entry failed any register holding more than one
     // attribute. It did, at three facilities, for as long as the reference
     // scenario has had two.
+    // Attribute and unit. A commitment covers one of each, because a total
+    // needs one unit: an unattributed scope holding tonnes of concentrate and
+    // megawatt hours of purchased energy is two commitments, and filtering on
+    // attribute alone made each one look as though it had dropped the other's
+    // deliveries.
     const attribute = e.attribute[0] ?? null;
+    const unit = e.unit ?? null;
     const inScope = entries.filter((x) =>
       x.type === "inbound" && x.sequence < e.sequence
-      && (attribute ? x.attribute.includes(attribute) : x.attribute.length === 0));
+      && (attribute ? x.attribute.includes(attribute) : x.attribute.length === 0)
+      && (x.unit ?? null) === unit);
     if (e.list.leafCount !== inScope.length) {
       f.push({ invariant: "list-commitment-total", entry: id(e),
                detail: `publishes ${e.list.leafCount} deliveries against ${inScope.length} ` +
-                       `in scope for ${attribute ?? "unattributed material"}` });
+                       `in scope for ${attribute ?? "unattributed material"} in ` +
+                       `${unit ?? "no unit"}` });
     }
     const mapped = e.list.mapping.map((m) => m.sequence).join(",");
     if (mapped !== inScope.map((x) => x.sequence).join(",")) {

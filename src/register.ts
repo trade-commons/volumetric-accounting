@@ -705,14 +705,22 @@ export class Register {
     // denominator a coverage figure is quoted against.
     const listCommitments: Entry[] = [];
     for (const attribute of [...this.rules.keys(), null]) {
-      const content = this.#inboundCommitment(attribute);
-      if (content.leafCount === 0) continue;
-      listCommitments.push(this.#append({
-        type: "list-commitment",
-        attribute: attribute ? [attribute] : [],
-        ...(content.unit ? { unit: content.unit } : {}),
-        list: content,
-      }));
+      // One commitment per unit, not merely per attribute. The total is what a
+      // claim is bounded by, and a total needs one unit: an unattributed scope
+      // holding both tonnes of concentrate and megawatt hours of purchased
+      // electricity was summing them into a number that measured nothing. That
+      // only became reachable once a facility bought energy, which is the sort
+      // of thing an unexercised path hides.
+      for (const unit of this.#unitsInScope(attribute)) {
+        const content = this.#inboundCommitment(attribute, unit);
+        if (content.leafCount === 0) continue;
+        listCommitments.push(this.#append({
+          type: "list-commitment",
+          attribute: attribute ? [attribute] : [],
+          ...(content.unit ? { unit: content.unit } : {}),
+          list: content,
+        }));
+      }
     }
 
 
@@ -733,10 +741,25 @@ export class Register {
    * weaker claim than one that does not, and the weaker claim is the credible
    * one.
    */
-  #inboundCommitment(attribute: string | null = null): ListContent {
+  /** The distinct units an inbound scope was measured in, in first-seen order. */
+  #unitsInScope(attribute: string | null): (string | undefined)[] {
+    const from = this.periodOpenedAt();
+    const seen: (string | undefined)[] = [];
+    for (const e of this.#entries) {
+      if (e.type !== "inbound" || e.sequence <= from) continue;
+      const inScope = attribute === null
+        ? e.attribute.length === 0
+        : e.attribute.includes(attribute);
+      if (inScope && !seen.includes(e.unit)) seen.push(e.unit);
+    }
+    return seen;
+  }
+
+  #inboundCommitment(attribute: string | null = null, unit?: string): ListContent {
     const from = this.periodOpenedAt();
     const inbound = this.#entries.filter(
       (e) => e.type === "inbound" && e.sequence > from
+             && (unit === undefined || e.unit === unit)
              && (attribute === null
                  ? e.attribute.length === 0
                  : e.attribute.includes(attribute)));
